@@ -16,6 +16,16 @@ export const CAPTION_TONES = {
     prompt:
       'Gaya FORMAL: sopan, profesional, seperti rilis media/korporat, tanpa slang berlebihan.',
   },
+  genz: {
+    label: '✨ Gen Z / Santai',
+    prompt:
+      'Gaya GEN Z / SANTAI: bahasa cair, natural, relatable kayak ngobrol sama temen. ' +
+      'Boleh pakai singkatan umum (btw, ngl, fyi, literally, literally gak nyangka, dll) dan ekspresi Gen Z ' +
+      '(no cap, real talk, fr fr, gaskeun, dll) tapi jangan berlebihan. ' +
+      'Ajak engagement: tanya pendapat, minta komen, atau kasih pilihan jawaban di caption. ' +
+      'Hook di kalimat pertama harus bikin penasaran atau relate. ' +
+      'Hashtag tetap relevan dan sesuai topik — jangan asal tempel hashtag trending yang tidak nyambung.',
+  },
 };
 
 export function getTonePrompt(toneKey) {

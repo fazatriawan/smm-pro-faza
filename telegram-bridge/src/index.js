@@ -1,3 +1,4 @@
+import { drainPublishJournal } from './utils/publishJournal.js';
 import { env } from './config/env.js';
 import { createWebhookApp } from './server/webhook.js';
 import { startBot, getBot } from './services/bot.js';
@@ -105,7 +106,9 @@ async function main() {
   const shutdown = async (signal) => {
     log.info({ signal }, `[App] ${signal} — shutting down…`);
     stopTodaySheetAutoRefreshLoop();
+    const drained = drainPublishJournal();
     getBot()?.stop(signal);
+    await drained;
     server.close();
     process.exit(0);
   };

@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { getSheetsClient } from '../config/google.js';
 import { env } from '../config/env.js';
-import { buildLivePostUrl } from '../utils/platformUrl.js';
+import { buildLivePostUrl, verifiedResultUrl, normalizeXUrl } from '../utils/platformUrl.js';
 import { getSpreadsheetId, getSpreadsheetUrl } from './spreadsheetSetup.js';
 import {
   PLATFORM_LABELS,
@@ -26,7 +26,7 @@ import {
   buildSheetAccountsFromTargets,
   summarizeSheetAccounts,
 } from './publishResult.js';
-import { getPost, listSocialAccounts } from './publisher.js';
+import { getPostResultsBatch, getPost, listSocialAccounts } from './publisher.js';
 import {
   annotateAccountsWithDayAttempts,
   annotateNewAccountsAgainstDayHistory,
@@ -96,6 +96,43 @@ const SHEET_BATCH_REFRESH_DELAYS_MS = [
 
 /** @type {ReturnType<typeof setInterval> | null} */
 let todaySheetAutoRefreshTimer = null;
+
+/** @type {(() => Promise<void>) | null} */
+let _autoFixLinksCallback = null;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let _autoFixLinksTimer = null;
+/** Timestamp ms terakhir auto fixlinks berhasil jalan — cegah duplikat run */
+let _autoFixLinksLastRanMs = 0;
+const AUTO_FIXLINKS_COOLDOWN_MS = 60 * 60_000; // 1 jam
+
+export function setAutoFixLinksCallback(fn) {
+  _autoFixLinksCallback = fn;
+}
+
+/** Dipanggil oleh runFixLinksSilent setelah selesai supaya cooldown aktif */
+export function markAutoFixLinksRan() {
+  _autoFixLinksLastRanMs = Date.now();
+}
+
+/** Dipanggil saat publish baru dimulai supaya fixlinks bisa jalan lagi untuk batch baru */
+export function resetAutoFixLinksCooldown() {
+  _autoFixLinksLastRanMs = 0;
+}
+
+function scheduleAutoFixLinks(netCounts) {
+  if (!_autoFixLinksCallback) return;
+  const totalPending = Object.values(netCounts || {}).reduce((s, n) => s + (n.pending || 0), 0);
+  if (_autoFixLinksTimer) { clearTimeout(_autoFixLinksTimer); _autoFixLinksTimer = null; }
+  if (totalPending > 0) return;
+  // Jangan schedule ulang kalau baru jalan dalam 1 jam terakhir
+  if (_autoFixLinksLastRanMs && Date.now() - _autoFixLinksLastRanMs < AUTO_FIXLINKS_COOLDOWN_MS) return;
+  _autoFixLinksTimer = setTimeout(() => {
+    _autoFixLinksTimer = null;
+    _autoFixLinksCallback().catch((err) =>
+      log.warn({ err: err.message }, '[Sheets] auto-fixlinks: ' + err.message)
+    );
+  }, 3 * 60_000);
+}
 
 function splitPostIds(postId) {
   return String(postId || '')
@@ -298,7 +335,7 @@ function buildWideSheetFromAccounts(event) {
   // tapi user harapkan semua yang jam-nya sama = satu kolom.
   const minuteBuckets = new Map(); // "2026-10-15T13:40" → instructionId pertama
   for (const acc of enriched) {
-    if (!acc.instructionSort) continue;
+    if (!acc.instructionSort || getPublishContext(acc.postId)?.instructionId) continue;
     const minute = new Date(acc.instructionSort).toISOString().slice(0, 16); // "YYYY-MM-DDTHH:MM"
     if (!minuteBuckets.has(minute)) {
       minuteBuckets.set(minute, acc.instructionId);
@@ -509,7 +546,7 @@ async function readPriorAccountsFromWideSheet(tabName, excludeIds, networksWithF
         ? 'published'
         : statusCell.includes('❌')
           ? 'failed'
-          : 'pending';
+          : statusCell.includes('Belum pasti') ? 'unknown' : 'pending';
       const url = /^https?:\/\//i.test(linkCell) ? linkCell : '';
 
       // Skip baris ini hanya jika post ID match DAN network-nya sudah ada di data baru.
@@ -544,7 +581,7 @@ async function mergeTodayAccountsForWideSheet(newAccounts, newPostIds, tabName) 
     return reconcileSheetAccounts([...others, ...(newAccounts || [])]);
   } catch (err) {
     log.warn({ err: err.message }, `[Sheets] merge today: ${err.message}`);
-    return reconcileSheetAccounts(newAccounts || []);
+    throw err;
   }
 }
 
@@ -809,10 +846,50 @@ export async function rewriteDailyTabFromAccounts(event) {
               if (id) acc.accountId = id;
             }
           }
-          accounts = [...annotated, ...sheetFallback];
+          // Pertahankan URL yang sudah diperbaiki (/fixlinks) di sheet lama agar
+          // auto-refresh / webhook tidak menimpa balik ke URL mentah (/video/{id} atau kosong).
+          const isValidTikHandleUrl = (u) => {
+            const m = String(u || '').match(/tiktok\.com\/@([^/%\s?#]+)\/video\/\d+/i);
+            return !!(m && /^[\x00-\x7F]+$/.test(m[1]) && m[1].toLowerCase() !== 'username');
+          };
+          const priorByKey = new Map();
+          for (const acc of sheetFallback) {
+            if (!acc.postId || !acc.url) continue;
+            const k = `${(acc.network || '').toLowerCase()}:${(acc.username || '').replace(/^@/, '').toLowerCase()}:${acc.postId}`;
+            if (!priorByKey.has(k) || isValidTikHandleUrl(acc.url)) {
+              priorByKey.set(k, acc.url);
+            }
+          }
+          for (const acc of annotated) {
+            if (!acc.postId) continue;
+            const net = (acc.network || '').toLowerCase();
+            const k = `${net}:${(acc.username || '').replace(/^@/, '').toLowerCase()}:${acc.postId}`;
+            const priorUrl = priorByKey.get(k);
+            if (!priorUrl) continue;
+            if (!acc.url) {
+              acc.url = priorUrl;
+            } else if (net === 'tiktok' && isValidTikHandleUrl(priorUrl) && !isValidTikHandleUrl(acc.url)) {
+              acc.url = priorUrl;
+            }
+          }
+
+          // Jangan include sheetFallback untuk akun yang sudah ada di annotated
+          // (network + username + postId sama) — ini mencegah blok instruksi duplikat
+          // ketika /syncpost dijalankan ulang untuk post yang sudah published.
+          const annotatedCovered = new Set(
+            annotated
+              .filter((a) => a.postId)
+              .map((a) => `${(a.network||'').toLowerCase()}:${(a.username||'').replace(/^@/,'').toLowerCase()}:${a.postId}`)
+          );
+          const filteredFallback = sheetFallback.filter((a) => {
+            if (!a.postId) return true;
+            const k = `${(a.network||'').toLowerCase()}:${(a.username||'').replace(/^@/,'').toLowerCase()}:${a.postId}`;
+            return !annotatedCovered.has(k);
+          });
+          accounts = [...annotated, ...filteredFallback];
         }
       } catch (err) {
-        log.warn({ err: err.message }, '[Sheets] rewriteDaily: fallback read gagal, lanjut tanpa merge');
+        throw err;
       }
     }
 
@@ -836,7 +913,6 @@ async function writeWideDailyTab(event) {
   );
 
   await ensureDailySheetTabCore(spreadsheetId, tabName, headerRow);
-  await clearDailyTabDataRows(spreadsheetId, tabName, headerRow.length);
 
   const annotated = event.accounts || [];
   const dupes = buildDuplicateAccountSummary(annotated);
@@ -844,25 +920,24 @@ async function writeWideDailyTab(event) {
   const rekapRows = buildDuplicateRekapSheetRows(dupes, colCount);
   const allRows = [...rekapRows, ...dataRows];
 
-  if (!allRows.length) {
-    return {
-      tabName,
-      spreadsheetUrl: getSpreadsheetUrl(spreadsheetId),
-      recorded: 0,
-      duplicateAccounts: dupes.length,
-      instructionCount: 0,
-    };
-  }
-
+  // Replace only the generated table in one request. If Sheets fails or the
+  // response is lost, a retry cannot append duplicate rows or leave a cleared tab.
   const sheets = getSheetsClient();
-  const colLetter = columnLetterFromIndex(colCount);
-  await sheets.spreadsheets.values.append({
-    spreadsheetId,
-    range: `${quoteTab(tabName)}!A:${colLetter}`,
-    valueInputOption: 'USER_ENTERED',
-    insertDataOption: 'INSERT_ROWS',
-    requestBody: { values: allRows },
-  });
+  const meta = await sheets.spreadsheets.get({spreadsheetId, fields:'sheets.properties'});
+  const grid = meta.data.sheets?.find(sheet => sheet.properties.title === tabName)?.properties;
+  if (!grid) throw new Error('Tab laporan tidak ditemukan: ' + tabName);
+  const sheetId = grid.sheetId;
+  const requests = [];
+  if (allRows.length + 1 > grid.gridProperties.rowCount) {
+    requests.push({appendDimension:{sheetId,dimension:'ROWS',length:allRows.length + 1 - grid.gridProperties.rowCount}});
+  }
+  requests.push({updateCells:{
+    range: {sheetId,startRowIndex:1,startColumnIndex:0,endColumnIndex:headerRow.length},
+    rows: allRows.map(row => ({values:row.map(value =>
+      value === '' || value == null ? {} : {userEnteredValue:{stringValue:String(value)}})})),
+    fields: 'userEnteredValue',
+  }});
+  await sheets.spreadsheets.batchUpdate({spreadsheetId,requestBody:{requests}});
 
   log.info(
     { tabName, rows: dataRows.length, instructions: instructionCount, dupes: dupes.length },
@@ -870,7 +945,7 @@ async function writeWideDailyTab(event) {
       (dupes.length ? `, ${dupes.length} akun duplikat` : ''),
   );
 
-  return {
+  const result = {
     tabName,
     spreadsheetUrl: getSpreadsheetUrl(spreadsheetId),
     recorded: dataRows.length,
@@ -880,6 +955,8 @@ async function writeWideDailyTab(event) {
     netCounts,
     accounts: event.accounts,
   };
+  scheduleAutoFixLinks(netCounts);
+  return result;
 }
 
 /**
@@ -1213,7 +1290,7 @@ export async function readPostIdsFromDailyTab(tabName) {
  * - Akun yang publish di beberapa sesi (URL sama/beda) dihitung semua
  * - Akun dengan sel Link kosong dilewati (tidak re-fetch dari API)
  */
-export async function readPublishedLinksFromDailyTab(tabName) {
+export async function readPublishedLinksFromDailyTab(tabName, { includeNoUrl = false } = {}) {
   const { header, rows } = await readDailyTabHeaderAndRows(tabName || getDailyTabName());
   if (!isWideSheetHeader(header)) return [];
 
@@ -1223,6 +1300,9 @@ export async function readPublishedLinksFromDailyTab(tabName) {
   const labelToNetwork = Object.fromEntries(
     Object.entries(PLATFORM_LABELS).map(([k, v]) => [v.toLowerCase(), k])
   );
+  // Alias network mentah + 'twitter' → 'x'
+  for (const net of Object.keys(PLATFORM_LABELS)) labelToNetwork[net] = net;
+  labelToNetwork['twitter'] = 'x';
 
   const accounts = [];
 
@@ -1235,14 +1315,20 @@ export async function readPublishedLinksFromDailyTab(tabName) {
 
     for (const inst of instructions) {
       const linkCell = String(row[inst.linkIdx] || '').trim();
-      if (!/^https?:\/\//i.test(linkCell)) continue; // kosong → skip
-
       const statusCell = String(row[inst.statusIdx] || '').trim();
       const status = statusCell.includes('✅')
         ? 'published'
         : statusCell.includes('❌')
           ? 'failed'
-          : 'pending';
+          : statusCell.includes('Belum pasti') ? 'unknown' : 'pending';
+
+      if (!/^https?:\/\//i.test(linkCell)) {
+        // Akun published tapi belum ada URL — sertakan jika diminta
+        if (includeNoUrl && status === 'published') {
+          accounts.push({ network, username, status, url: '' });
+        }
+        continue;
+      }
 
       accounts.push({ network, username, status, url: linkCell });
     }
@@ -1320,6 +1406,7 @@ async function ensureDailySheetTabCore(spreadsheetId, tabName, headerRow) {
     range: `${quoteTab(tabName)}!A1:ZZ1`,
   });
   const currentHeader = headerRes.data.values?.[0] || [];
+  if (!headerRow?.length && isWideSheetHeader(currentHeader)) return tabName;
   const needsUpdate =
     currentHeader.join('|') !== header.join('|') ||
     isLegacySheetHeader(currentHeader);
@@ -1501,11 +1588,17 @@ export async function writeLinksToRightmostColumn(dateLabel, lines) {
   // Hapus isi lama dulu agar baris dari run sebelumnya tidak tersisa
   await sheets.spreadsheets.values.clear({
     spreadsheetId,
-    range: `${quoteTab(LINKS_TAB_NAME)}!A:A`,
+    range: `${quoteTab(LINKS_TAB_NAME)}!A:B`,
   });
 
-  // Tulis ulang isi tab
-  const values = [[`🔗 Link Hari Ini (${dateLabel})`], ...lines.map((l) => [l])];
+  // Tulis ulang isi tab — baris bernomor ("1. url") dipisah ke dua kolom (nomor | link)
+  const values = [
+    [`🔗 Link Hari Ini (${dateLabel})`, ''],
+    ...lines.map((l) => {
+      const m = l.match(/^(\d+)\.\s+(.+)$/);
+      return m ? [m[1], m[2]] : [l, ''];
+    }),
+  ];
   await sheets.spreadsheets.values.update({
     spreadsheetId,
     range: `${quoteTab(LINKS_TAB_NAME)}!A1`,
@@ -1606,9 +1699,17 @@ export async function fixTikTokLinksInSheet(feedByUsername, tabName) {
       if (!cell.includes('tiktok.com')) continue;
       if (cell === newUrl) { alreadyCorrect++; continue; }
 
+      // Jangan timpa jika video ID berbeda — berarti posting berbeda (2 broadcast hari ini)
+      const existingVideoId = cell.match(/\/video\/(\d+)/i)?.[1];
+      const newVideoId = newUrl.match(/\/video\/(\d+)/i)?.[1];
+      if (existingVideoId && newVideoId && existingVideoId !== newVideoId) {
+        alreadyCorrect++;
+        continue;
+      }
+
       // rows[0] = sheet row 2 (header is row 1), so sheet row = rowIdx + 2
       const colLetter = columnLetterFromIndex(col + 1);
-      updates.push({ range: `${quoteTab(tab)}!${colLetter}${rowIdx + 2}`, values: [[newUrl]] });
+      updates.push({ range: `${quoteTab(tab)}!${colLetter}${rowIdx + 2}`, values: [[normalizeXUrl(newUrl)]] });
     }
   }
 
@@ -1648,12 +1749,78 @@ function platformDomains(net) {
 }
 
 /**
+ * Ekstrak identifier unik posting dari URL agar bisa membedakan "post berbeda"
+ * vs "format URL berbeda untuk post yang sama".
+ * @param {string} net - network lowercase
+ * @param {string} url
+ * @returns {string|null}
+ */
+function extractPostId(net, url) {
+  const s = String(url || '').trim();
+  switch (net) {
+    case 'tiktok': {
+      const m = s.match(/\/video\/(\d+)/i);
+      return m?.[1] || null;
+    }
+    case 'instagram': {
+      const m = s.match(/\/(?:p|reel|tv)\/([A-Za-z0-9_-]+)/i);
+      return m?.[1] || null;
+    }
+    case 'threads': {
+      const m = s.match(/\/post\/([A-Za-z0-9_-]+)/i);
+      return m?.[1] || null;
+    }
+    case 'facebook': {
+      const m = s.match(/\/share\/r\/([A-Za-z0-9_-]+)/i)
+        || s.match(/story_fbid=(\d+)/i)
+        || s.match(/\/posts\/(\d+)/i)
+        || s.match(/\/reel\/(\d+)/i);
+      return m?.[1] || null;
+    }
+    default:
+      return null;
+  }
+}
+
+/**
  * Update link posting di sheet untuk semua platform dari data feed.
  * Mengisi sel link yang kosong dan memperbarui status pending ke "✅ Live".
  * @param {Map<string, Map<string, string>>} feedByPlatformUsername - network → Map<username_lower, url>
  * @param {string} [tabName]
  * @returns {Promise<{ updated: number, notFound: string[], alreadyCorrect: number, byPlatform: Record<string, number> }>}
  */
+export async function repairVerifiedLinks(tabName = getDailyTabName(), networks = []) {
+  const spreadsheetId = await getSpreadsheetId();
+  return withSheetLock(spreadsheetId, async () => {
+    const { header, rows, tab } = await readDailyTabHeaderAndRows(tabName);
+    const { instructions } = parseWideSheetHeader(header);
+    const labels = new Map(Object.entries(PLATFORM_LABELS).map(([net,label]) => [label.toLowerCase(), net]));
+    const cells = [];
+    for (const [index,row] of rows.entries()) {
+      const label = String(row[0] || '').toLowerCase();
+      const network = labels.get(label) || label;
+      if (networks.length && !networks.includes(network)) continue;
+      for (const {postIdIdx,linkIdx,statusIdx} of instructions) {
+        const ids = splitPostIds(row[postIdIdx]);
+        if (!ids.length || !String(row[statusIdx] || '').includes('✅')) continue;
+        cells.push({ids, network, username: row[1], current: String(row[linkIdx] || '').trim(),
+          range: quoteTab(tab) + '!' + columnLetterFromIndex(linkIdx + 1) + (index + 2)});
+      }
+    }
+    const ids = [...new Set(cells.flatMap(c => c.ids))];
+    const results = await getPostResultsBatch(ids);
+    const data = [];
+    for (const cell of cells) {
+      const url = verifiedResultUrl(cell, results);
+      if (url && url !== cell.current) data.push({range:cell.range, values:[[url]]});
+    }
+    if (data.length) await getSheetsClient().spreadsheets.values.batchUpdate({
+      spreadsheetId, requestBody: {valueInputOption:'RAW', data},
+    });
+    return data.length;
+  });
+}
+
 export async function fixLinksInSheet(feedByPlatformUsername, tabName) {
   const { header, rows, tab, spreadsheetId } = await readDailyTabHeaderAndRows(tabName);
   if (!rows.length) return { updated: 0, notFound: [], alreadyCorrect: 0, byPlatform: {} };
@@ -1665,11 +1832,21 @@ export async function fixLinksInSheet(feedByPlatformUsername, tabName) {
   const labelToNet = new Map(
     Object.entries(PLATFORM_LABELS).map(([net, lbl]) => [lbl, net])
   );
+  // Alias: nilai network mentah sebagai fallback label (baris lama sebelum normalisasi)
+  for (const net of Object.keys(PLATFORM_LABELS)) labelToNet.set(net, net);
+  labelToNet.set('twitter', 'x'); // 'twitter' di sheet → network 'x'
 
   const updates = [];
   let alreadyCorrect = 0;
+  let skipped = 0;
   const updatedByNet = {};
   const notFoundByNet = {};
+  const debugSamples = []; // untuk diagnostic: max 5 sample
+  // Sel TikTok dengan /video/{id} (tanpa @username) yang perlu di-resolve via HTTP redirect
+  const needsResolve = [];
+  // Cursor per (net:username): berapa instruction block sudah dikonsumsi untuk akun ini.
+  // Digunakan saat feedForNet menyimpan array URL (semua posting hari ini, oldest-first).
+  const urlCursor = new Map();
 
   for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
     const row = rows[rowIdx];
@@ -1678,17 +1855,63 @@ export async function fixLinksInSheet(feedByPlatformUsername, tabName) {
     if (!net) continue;
 
     const feedForNet = feedByPlatformUsername.get(net);
-    if (!feedForNet?.size) continue;
+    const hasTikKey = net === 'tiktok' && feedByPlatformUsername.has('tiktok');
+    if (!feedForNet?.size && !hasTikKey) continue;
 
     const rawUsername = String(row[1] || '').replace(/^@/, '').trim().toLowerCase();
     if (!rawUsername) continue;
 
-    const newUrl = feedForNet.get(rawUsername);
-    if (!newUrl) {
+    const rawEntry = feedForNet?.get(rawUsername);
+    if (!rawEntry) {
+      // X: kalau sel sudah ada 'twitter.com/user/status/ID' → konversi langsung ke x.com/username/status/ID
+      if (net === 'x') {
+        for (const { linkIdx, statusIdx, postIdIdx } of instructions) {
+          const linkCell = String(row[linkIdx] ?? '');
+          const statusCell = String(row[statusIdx] ?? '');
+          const postIdCell = String(row[postIdIdx] ?? '');
+          if (!statusCell.trim() && !postIdCell.trim()) continue;
+          const m = linkCell.match(/twitter\.com\/user\/status\/(\d+)/i);
+          if (!m) continue;
+          const fixedUrl = `https://x.com/${rawUsername}/status/${m[1]}`;
+          updates.push({
+            range: `${quoteTab(tab)}!${columnLetterFromIndex(linkIdx + 1)}${rowIdx + 2}`,
+            values: [[fixedUrl]],
+          });
+          updatedByNet['x'] = (updatedByNet['x'] || 0) + 1;
+        }
+        continue;
+      }
+      // TikTok: walau feed PostForme kosong untuk akun ini, tetap scan sel /video/{id}
+      // agar second-pass resolver (cache handle + HTTP/oEmbed) tetap bisa menambah @handle asli.
+      if (net === 'tiktok') {
+        let queuedAny = false;
+        for (const { linkIdx, statusIdx, postIdIdx } of instructions) {
+          const linkCell = String(row[linkIdx] ?? '').trim();
+          const statusCell = String(row[statusIdx] ?? '');
+          const postIdCell = String(row[postIdIdx] ?? '');
+          if (!statusCell.trim() && !postIdCell.trim()) continue;
+          if (/tiktok\.com\/video\/\d+/i.test(linkCell) && !linkCell.includes('/@')) {
+            needsResolve.push({
+              range: `${quoteTab(tab)}!${columnLetterFromIndex(linkIdx + 1)}${rowIdx + 2}`,
+              url: linkCell,
+              username: rawUsername,
+            });
+            queuedAny = true;
+          }
+        }
+        if (!queuedAny) {
+          if (!notFoundByNet[net]) notFoundByNet[net] = new Set();
+          notFoundByNet[net].add(rawUsername);
+        }
+        continue;
+      }
       if (!notFoundByNet[net]) notFoundByNet[net] = new Set();
       notFoundByNet[net].add(rawUsername);
       continue;
     }
+    // Array → cursor mode (semua URL hari ini urut oldest-first); string → single mode
+    const urlList = Array.isArray(rawEntry) ? rawEntry : null;
+    const cursorKey = `${net}:${rawUsername}`;
 
     const domains = platformDomains(net);
     const sheetRow = rowIdx + 2;
@@ -1701,15 +1924,54 @@ export async function fixLinksInSheet(feedByPlatformUsername, tabName) {
       // Skip instruction blocks tanpa data (tidak ada posting untuk instruksi ini)
       if (!statusCell.trim() && !postIdCell.trim()) continue;
 
+      // Resolve URL untuk instruction block ini
+      let newUrl;
+      let hasDedicatedUrl = false;
+      if (urlList) {
+        const cursorIdx = urlCursor.get(cursorKey) || 0;
+        urlCursor.set(cursorKey, cursorIdx + 1);
+        if (cursorIdx < urlList.length) {
+          newUrl = urlList[cursorIdx];
+          hasDedicatedUrl = true;
+        } else {
+          newUrl = urlList[urlList.length - 1];
+        }
+      } else {
+        newUrl = rawEntry;
+      }
+
       const isPending = /pending|⏳/i.test(statusCell) || statusCell.trim() === '';
       const hasMatchDomain = domains.some((d) => linkCell.includes(d));
       const isEmptyLink = !linkCell.trim();
-      const isWrongLink = hasMatchDomain && linkCell !== newUrl;
 
-      if (isEmptyLink || isWrongLink) {
+      let shouldUpdate = false;
+      if (hasDedicatedUrl) {
+        // URL dari array (2× posting) — percaya urutan cursor, update kalau berbeda
+        shouldUpdate = isEmptyLink || linkCell !== newUrl;
+      } else {
+        // Single URL dari feed — selalu update kalau domain cocok dan URL beda
+        // isDifferentPost tidak dipakai lagi: 2× accounts sudah dilindungi via hasDedicatedUrl cursor
+        const isNotValidUrl = !!(linkCell && !linkCell.startsWith('http'));
+        const isWrongLink = (hasMatchDomain || isNotValidUrl) && linkCell !== newUrl;
+        shouldUpdate = isEmptyLink || isWrongLink;
+      }
+
+      // Jangan downgrade URL TikTok yang sudah punya @handle valid ke URL bare /video/ atau display name
+      if (net === 'tiktok' && shouldUpdate && !isEmptyLink) {
+        const existingMatch = linkCell.match(/tiktok\.com\/@([^/%\s?#]+)\/video\/\d+/i);
+        const newMatch = newUrl.match(/tiktok\.com\/@([^/%\s?#]+)\/video\/\d+/i);
+        const existingHasValidHandle = !!(existingMatch && /^[\x00-\x7F]+$/.test(existingMatch[1]) && existingMatch[1].toLowerCase() !== 'username');
+        const newHasValidHandle = !!(newMatch && /^[\x00-\x7F]+$/.test(newMatch[1]) && newMatch[1].toLowerCase() !== 'username');
+        if (existingHasValidHandle && !newHasValidHandle) {
+          shouldUpdate = false;
+          alreadyCorrect++;
+        }
+      }
+
+      if (shouldUpdate) {
         updates.push({
           range: `${quoteTab(tab)}!${columnLetterFromIndex(linkIdx + 1)}${sheetRow}`,
-          values: [[newUrl]],
+          values: [[normalizeXUrl(newUrl)]],
         });
         if (isPending) {
           updates.push({
@@ -1718,8 +1980,40 @@ export async function fixLinksInSheet(feedByPlatformUsername, tabName) {
           });
         }
         updatedByNet[net] = (updatedByNet[net] || 0) + 1;
+        if (debugSamples.length < 5) debugSamples.push({ net, user: rawUsername, result: 'updated', old: linkCell?.slice(0, 60), new: newUrl?.slice(0, 60) });
+        if (net === 'tiktok' && /tiktok\.com\/video\/\d+/i.test(newUrl) && !newUrl.includes('/@')) {
+          needsResolve.push({
+            range: `${quoteTab(tab)}!${columnLetterFromIndex(linkIdx + 1)}${sheetRow}`,
+            url: newUrl,
+            username: rawUsername,
+          });
+        }
       } else if (hasMatchDomain && linkCell === newUrl) {
         alreadyCorrect++;
+        if (debugSamples.length < 5) debugSamples.push({ net, user: rawUsername, result: 'correct', url: linkCell?.slice(0, 60) });
+        // Bare TikTok URL (sama dengan feed tapi tanpa @username) → perlu resolve via HTTP redirect
+        if (net === 'tiktok' && /tiktok\.com\/video\/\d+/i.test(linkCell) && !linkCell.includes('/@')) {
+          needsResolve.push({
+            range: `${quoteTab(tab)}!${columnLetterFromIndex(linkIdx + 1)}${sheetRow}`,
+            url: linkCell,
+            username: rawUsername,
+          });
+        }
+      } else {
+        skipped++;
+        if (debugSamples.length < 5) {
+          const existingPostId = extractPostId(net, linkCell);
+          const newPostId = extractPostId(net, newUrl);
+          debugSamples.push({ net, user: rawUsername, result: 'skipped', reason: !linkCell.trim() ? 'empty' : !hasMatchDomain ? 'no-domain' : (existingPostId && newPostId && existingPostId !== newPostId) ? `diff-post(${existingPostId?.slice(-6)}≠${newPostId?.slice(-6)})` : 'same-url', old: linkCell?.slice(0, 60), new: newUrl?.slice(0, 60) });
+        }
+        // TikTok /video/{id} tanpa @username → masukkan ke antrian resolve
+        if (net === 'tiktok' && /tiktok\.com\/video\/\d+/i.test(linkCell) && !linkCell.includes('/@')) {
+          needsResolve.push({
+            range: `${quoteTab(tab)}!${columnLetterFromIndex(linkIdx + 1)}${sheetRow}`,
+            url: linkCell,
+            username: rawUsername,
+          });
+        }
       }
     }
   }
@@ -1731,12 +2025,17 @@ export async function fixLinksInSheet(feedByPlatformUsername, tabName) {
     });
   }
 
-  log.info({ updated: updates.length, byPlatform: updatedByNet }, '[Sheets] fixLinksInSheet selesai');
+  log.info({ updated: updates.length, byPlatform: updatedByNet, skipped, needsResolve: needsResolve.length }, '[Sheets] fixLinksInSheet selesai');
   return {
     updated: updates.length,
     notFound: Object.values(notFoundByNet).flatMap((s) => [...s]),
     alreadyCorrect,
+    skipped,
+    debugSamples,
+    needsResolve,
     byPlatform: updatedByNet,
+    spreadsheetId,
+    tab,
   };
 }
 

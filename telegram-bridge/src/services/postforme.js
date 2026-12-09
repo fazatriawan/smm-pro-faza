@@ -13,6 +13,8 @@ import {
 import { createLogger } from '../utils/logger.js';
 import { dataPath } from '../utils/dataPath.js';
 
+import { needsTikTokVerification, matchTikTokFeed } from '../utils/tiktokDelivery.js';
+
 const log = createLogger('postforme');
 
 const BASE_URL = 'https://api.postforme.dev';
@@ -22,9 +24,7 @@ let _accountsCacheTime = 0;
 let _accountsInflight = null;
 const ACCOUNTS_CACHE_TTL_MS = 15 * 60 * 1000;
 
-// Cache hasil publish — PostForme menghapus post dari API setelah diproses (404),
-// sehingga polling tidak bisa dapat status. Cache ini jadi fallback: kalau getPost
-// dapat 404, kembalikan data dari cache dengan status 'published'.
+// Cache menyimpan target serta hasil per akun terakhir yang diketahui.
 // Cache juga disimpan ke disk supaya survive restart bot.
 const _postResultCache = new Map(); // postId → { post, savedAt }
 const CACHE_FILE = dataPath('postforme-cache.json');
@@ -38,7 +38,15 @@ function _loadCacheFromDisk() {
     const now = Date.now();
     let loaded = 0;
     for (const [postId, { post, savedAt }] of Object.entries(entries)) {
-      if (now - savedAt < CACHE_TTL_MS) {
+      if (post && now - savedAt < CACHE_TTL_MS) {
+        // Older cache entries could promote every target to published on a 404.
+        if (!post.accountStatusesVerified) {
+          for (const a of post.socialAccounts || []) {
+            if (a.error) a.status = 'failed';
+            else if (!a.url && !a.platformPostId) a.status = 'pending';
+          }
+          post.status = aggregateStatus(post.socialAccounts || []);
+        }
         _postResultCache.set(postId, { post, savedAt });
         loaded++;
       }
@@ -69,12 +77,12 @@ _loadCacheFromDisk();
 function buildCachedPost(postId, accts) {
   return {
     id: String(postId),
-    status: 'published',
+    status: 'pending',
     socialAccounts: accts.map((a) => ({
       id: a.id,
       network: a.network,
       username: a.username,
-      status: 'published',
+      status: 'pending',
       url: '',
       error: null,
     })),
@@ -117,7 +125,9 @@ Object.assign(PLATFORM_TO_NETWORK, {
   instagram_personal: 'instagram',
   fb: 'facebook',
   tt: 'tiktok',
-  tw: 'twitter',
+  tw: 'x',
+  twitter: 'x',
+  x: 'x', // override hasil loop yang salah (loop pasang 'x' → 'twitter' karena twitter:x di NETWORK_TO_PLATFORM)
 });
 
 function toNetwork(platform) {
@@ -178,6 +188,51 @@ export async function getCachedAccounts() {
       throw err;
     });
   return _accountsInflight;
+}
+
+/**
+ * Ambil semua akun dari post result cache yang punya URL dan network tertentu.
+ * Dipakai untuk /fixlinks pada platform yang feed-nya tidak tersedia (mis. X).
+ * @param {string} network  — 'x' atau 'twitter'
+ * @param {string} [sinceDate]  — 'YYYY-MM-DD' WIB, filter berdasarkan savedAt (opsional)
+ * @returns {Array<{ username: string, url: string, platformPostId: string|null }>}
+ */
+export function getCachedPostResultsByNetwork(network, sinceDate) {
+  const nets = new Set(network === 'x' || network === 'twitter' ? ['x','twitter'] : [network]);
+  const sinceMs = sinceDate
+    ? new Date(sinceDate + 'T00:00:00+07:00').getTime()
+    : 0;
+  /** @type {Map<string, { url: string, platformPostId: string|null }>} */
+  const byUsername = new Map();
+  for (const { post, savedAt } of _postResultCache.values()) {
+    if (sinceMs && savedAt < sinceMs) continue;
+    for (const acc of (post?.socialAccounts || [])) {
+      if (!nets.has((acc.network || '').toLowerCase())) continue;
+      // PostForme kadang mengembalikan '/user/status/ID' (placeholder, bukan username asli)
+      const rawUrl = acc.url || '';
+      const url = (rawUrl && !/\/user\/status\//i.test(rawUrl))
+        ? rawUrl
+        : buildLivePostUrl_(acc.network, acc.username, acc.platformPostId);
+      if (!url) continue;
+      const uname = (acc.username || '').replace(/^@/, '').toLowerCase();
+      if (!uname) continue;
+      if (!byUsername.has(uname)) {
+        byUsername.set(uname, { url, platformPostId: acc.platformPostId ?? null });
+      }
+    }
+  }
+  return [...byUsername.entries()].map(([username, v]) => ({ username, ...v }));
+}
+
+function buildLivePostUrl_(network, username, platformPostId) {
+  if (!platformPostId) return '';
+  const handle = (username || '').replace(/^@/, '').trim();
+  if (network === 'x' || network === 'twitter') {
+    return handle
+      ? `https://x.com/${encodeURIComponent(handle)}/status/${platformPostId}`
+      : `https://x.com/i/web/status/${platformPostId}`;
+  }
+  return '';
 }
 
 export function invalidateAccountsCache() {
@@ -253,16 +308,6 @@ export async function listSocialAccounts() {
   }
   log.info({ platformCounts }, '[PostForme] listSocialAccounts — platform counts dari raw API');
 
-  // Log field keys dari beberapa akun TikTok untuk debug username mapping
-  const tiktokSamples = connected.filter((a) => (a.platform ?? a.type ?? '').toLowerCase() === 'tiktok').slice(0, 3);
-  if (tiktokSamples.length) {
-    log.info({ samples: tiktokSamples.map((a) => ({ username: a.username, name: a.name, handle: a.handle, display_name: a.display_name, profile_name: a.profile_name, metadata: a.metadata })) }, '[PostForme] TikTok account raw fields');
-  }
-  const fbSamples = connected.filter((a) => (a.platform ?? a.type ?? '').toLowerCase() === 'facebook').slice(0, 3);
-  if (fbSamples.length) {
-    log.info({ samples: fbSamples.map((a) => ({ id: a.id, username: a.username, name: a.name, page_id: a.page_id, pageId: a.pageId, user_id: a.user_id, platform_id: a.platform_id, external_id: a.external_id })) }, '[PostForme] Facebook account raw fields');
-  }
-
   const mapped = connected
     .map((a) => {
       const network = toNetwork(a.platform ?? a.type ?? a.provider ?? '');
@@ -299,16 +344,27 @@ export async function listSocialAccounts() {
  * @returns {Promise<{ id: string, url: string, filename: string, mimeType: string }>}
  */
 export async function uploadMediaBuffer({ buffer, filename, mimeType }) {
-  // Step 1: minta signed upload URL
+  // Step 1: minta signed upload URL — retry pada rate limit (429)
   let createRes;
-  try {
-    createRes = await client.post('/v1/media/create-upload-url', {
-      filename,
-      content_type: mimeType,
-      size: buffer.length,
-    });
-  } catch (err) {
-    throw new Error(`Upload media gagal: ${formatError(err)}`);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      createRes = await client.post('/v1/media/create-upload-url', {
+        filename,
+        content_type: mimeType,
+        size: buffer.length,
+      });
+      break;
+    } catch (err) {
+      const status = err.response?.status;
+      const isRateLimit = status === 429 || String(err.response?.data?.code ?? '').includes('rate_limit');
+      if (isRateLimit && attempt < 3) {
+        const retryAfter = Number(err.response?.headers?.['retry-after'] || 10) * (attempt + 1);
+        log.warn({ attempt, retryAfter }, '[PostForme] create-upload-url rate limited — retry');
+        await sleep(retryAfter * 1000);
+        continue;
+      }
+      throw new Error(`Upload media gagal: ${formatError(err)}`);
+    }
   }
   const raw = createRes.data;
   const meta = raw?.data ?? raw;
@@ -389,10 +445,21 @@ async function uploadMediaFromDrive(driveFile) {
  * — interface sama seperti woopsocial agar bot.js bisa pakai keduanya.
  */
 export async function uploadMediaForTargets(driveMediaFiles, socialAccountIds, opts = {}) {
-  const { carouselMode = false } = opts;
+  const { carouselMode = false, preUploadedUrls = null } = opts;
   const allAccounts = await listSocialAccounts();
   const byNet = groupAccountsByNetwork(socialAccountIds, allAccounts);
   const networks = Object.keys(byNet);
+
+  // Fill-up re-use: kalau caller sudah punya URL PostForme dari upload sebelumnya,
+  // skip semua proses upload dan langsung pakai URL tersebut.
+  if (preUploadedUrls?.length) {
+    const allAccounts2 = await getCachedAccounts();
+    const byNet2 = groupAccountsByNetwork(socialAccountIds, allAccounts2);
+    const mediaItems = preUploadedUrls.map((url, i) => ({ id: `pf_reuse_${i}`, url }));
+    const byNetwork = {};
+    for (const net of Object.keys(byNet2)) { byNetwork[net] = mediaItems; }
+    return { byNetwork, imageToVideoNetworks: [], imageToVideoSilent: false, tiktokNormalized: null };
+  }
 
   const hasVideo = driveMediaFiles.some((f) => f.mimeType?.startsWith('video/'));
   const images = driveMediaFiles.filter((f) => f.mimeType?.startsWith('image/'));
@@ -427,6 +494,7 @@ export async function uploadMediaForTargets(driveMediaFiles, socialAccountIds, o
       filesToUpload = await Promise.all(
         driveMediaFiles.map(async (f) => {
           if (!f.mimeType?.startsWith('video/')) return f;
+          if (!f.buffer && !f.id) return f; // Telegram upload yang buffernya sudah di-clear — skip normalisasi
           const resolved = f.buffer
             ? { buffer: f.buffer, mimeType: f.mimeType, name: f.name }
             : await downloadFile(f.id);
@@ -488,124 +556,130 @@ export async function publishBulk({
   tiktokVideoBuffer: _tvb,
   tiktokVideoName: _tvn,
 }) {
-  // Ekstrak mediaUrls dari mediaByNetwork jika tidak diberikan langsung
-  const mediaUrls = mediaUrlsIn
-    ?? (mediaByNetwork
-      ? [...new Set(Object.values(mediaByNetwork).flat().map((m) => m.url).filter(Boolean))]
-      : []);
-  const allAccounts = await getCachedAccounts();
-  const byNet = groupAccountsByNetwork(socialAccountIds, allAccounts);
-  const networks = Object.keys(byNet);
-
-  if (!networks.length) return { postIds: [], results: [] };
-
-  const captionsByNetwork =
-    captionsByNetworkIn || buildCaptionsByNetwork(baseCaption, networks);
-
-  const schedule = scheduledAt ? new Date(scheduledAt).toISOString() : undefined;
-
-  // Group accounts by caption (satu request PostForme per caption unik)
-  const captionGroups = new Map(); // caption → Account[]
-  for (const [net, accts] of Object.entries(byNet)) {
-    const cap = captionsByNetwork[net] || baseCaption;
-    if (!captionGroups.has(cap)) captionGroups.set(cap, []);
-    captionGroups.get(cap).push(...accts);
-  }
-
-  // Semua platform: kirim max 5 akun per PostForme call dengan variasi caption per kelompok.
-  // TikTok: jeda 1 menit antar kelompok. Platform lain: jeda 300ms.
-  const VARIATION_CHUNK_SIZE = 5;
-  const TIKTOK_CHUNK_DELAY_MS = 60_000;
-
+  const batches = await planPostformeBatches({
+    baseCaption, captionsByNetwork: captionsByNetworkIn, mediaUrls: mediaUrlsIn,
+    mediaByNetwork, scheduledAt, socialAccountIds,
+  });
   const postIds = [];
   const results = [];
-  let callIdx = 0;
+  for (const batch of batches) {
+    await sleep(batch.delayMs);
+    const postId = await sendPostformeBatch(batch);
+    postIds.push(postId);
+    results.push(...batch.accounts.map(a => ({ accountId: a.id, network: a.network,
+      username: a.username, status: 'pending', postId })));
+  }
+  return { postIds, results, accountCount: results.length, batchCount: batches.length };
+}
 
-  for (const [caption, accts] of captionGroups) {
-    if (!accts.length) continue;
-
-    const subBatches = Array.from(
-      { length: Math.ceil(accts.length / VARIATION_CHUNK_SIZE) },
-      (_, i) => accts.slice(i * VARIATION_CHUNK_SIZE, (i + 1) * VARIATION_CHUNK_SIZE)
-    );
-    if (!subBatches.length) continue;
-
-    // Generate variasi caption untuk semua kelompok (1 AI call, hasilnya di-cache)
-    const captionVariants = await generateCaptionVariations(caption, subBatches.length)
-      .catch(() => Array(subBatches.length).fill(caption));
-
-    for (let bi = 0; bi < subBatches.length; bi++) {
-      const bAccts = subBatches[bi];
-      const prevHasTiktok = bi > 0 && subBatches[bi - 1].some((a) => (a.network || '').toLowerCase() === 'tiktok');
-      const curHasTiktok  = bAccts.some((a) => (a.network || '').toLowerCase() === 'tiktok');
-
-      if (callIdx > 0 || bi > 0) {
-        await sleep(prevHasTiktok && curHasTiktok ? TIKTOK_CHUNK_DELAY_MS : 300);
-      }
-
-      const mediaObjects = mediaUrls.map((url) => ({ url }));
-      const payload = {
-        caption: captionVariants[bi] ?? caption,
-        social_accounts: bAccts.map((a) => a.id),
-        ...(mediaObjects.length ? { media: mediaObjects } : {}),
-        ...(schedule ? { scheduled_at: schedule } : {}),
-      };
-      if (bi === 0) {
-        log.info({ mediaUrls, payloadMedia: payload.media, accountCount: bAccts.length }, '[PostForme] publishBulk payload media');
-      }
-      if (subBatches.length > 1) {
-        log.info({ chunk: bi + 1, total: subBatches.length, accounts: bAccts.length, network: bAccts[0]?.network }, '[PostForme] caption variant chunk');
-      }
-
-      let posted = false;
-      for (let attempt = 0; attempt < 3 && !posted; attempt++) {
-        try {
-          if (attempt > 0) await sleep(2000 * attempt);
-          const res = await client.post('/v1/social-posts', payload);
-          const body = res.data?.data ?? res.data;
-          const postId = String(body?.id ?? '');
-          if (postId) {
-            postIds.push(postId);
-            // Cache hasil publish sebagai fallback — PostForme hapus post dari API setelah diproses
-            _postResultCache.set(postId, { post: buildCachedPost(postId, bAccts), savedAt: Date.now() });
-            _saveCacheToDisk();
-          }
-          for (const a of bAccts) {
-            results.push({
-              accountId: a.id,
-              network: a.network,
-              username: a.username,
-              status: 'pending',
-              postId,
-            });
-          }
-          callIdx++;
-          posted = true;
-          log.info(
-            { postId, accounts: bAccts.length },
-            `[PostForme] Post dibuat: ${postId} (${bAccts.length} akun)`
-          );
-        } catch (err) {
-          const status = err.response?.status;
-          if (status === 429 && attempt < 2) {
-            const retryAfter = Number(err.response?.headers?.['retry-after'] || 5);
-            log.warn({ attempt, retryAfter }, '[PostForme] 429 rate limit — retry');
-            await sleep(retryAfter * 1000);
-            continue;
-          }
-          // Retry pada 524/502/503/504 (Cloudflare gateway timeout dari PostForme)
-          if ((status === 524 || status === 502 || status === 503 || status === 504) && attempt < 2) {
-            log.warn({ attempt, status }, '[PostForme] gateway timeout — retry');
-            await sleep(5000 * (attempt + 1));
-            continue;
-          }
-          throw new Error(`Publish PostForme gagal: ${formatError(err)}`);
-        }
-      }
+export async function planPostformeBatches({ baseCaption, captionsByNetwork, mediaUrls,
+  mediaByNetwork, scheduledAt, socialAccountIds, staggerMs = 0, accounts }) {
+  const byNet = groupAccountsByNetwork(socialAccountIds, accounts ?? await getCachedAccounts());
+  const networks = Object.keys(byNet);
+  if (Object.values(byNet).flat().length !== new Set(socialAccountIds).size) {
+    throw new Error('Sebagian target PostForme tidak ditemukan. Periksa pilihan akun.');
+  }
+  const captions = captionsByNetwork || buildCaptionsByNetwork(baseCaption, networks);
+  const batches = [];
+  const start = Date.now();
+  for (const [index, net] of networks.entries()) {
+    const group = byNet[net];
+    const caption = captions[net] || baseCaption;
+    const count = Math.ceil(group.length / 5);
+    const variants = await generateCaptionVariations(caption, count).catch(() => []);
+    const urls = mediaUrls ?? (mediaByNetwork?.[net] ?? []).map(m => m.url).filter(Boolean);
+    const schedule = scheduledAt || (staggerMs && index ? new Date(start + index * staggerMs).toISOString() : null);
+    for (let i = 0; i < count; i++) {
+      const accounts = group.slice(5 * i, 5 * i + 5).map(({ id, network, username }) => ({ id, network, username }));
+      batches.push({
+        accounts,
+        delayMs: net === 'tiktok' && i > 0 ? 60_000 : batches.length ? 300 : 0,
+        payload: {
+          caption: variants[i] ?? caption,
+          social_accounts: accounts.map(a => a.id),
+          ...(urls.length ? { media: urls.map(url => ({ url })) } : {}),
+          ...(schedule ? { scheduled_at: new Date(schedule).toISOString() } : {}),
+        },
+      });
     }
   }
+  return batches;
+}
 
-  return { postIds, results };
+export async function lookupPostByReference(reference) {
+  const { data } = await client.get('/v1/social-posts', { params: { external_id: reference, limit: 2 } });
+  const items = Array.isArray(data?.data) ? data.data : data;
+  if (!Array.isArray(items) || data?.meta?.next || Number(data?.meta?.total) > 1) return null;
+  const matches = items.filter(p => p.external_id === reference && p.id);
+  return matches.length === 1 ? String(matches[0].id) : null;
+}
+
+export async function sendPostformeBatch({ accounts, payload }) {
+  for (let attempt = 0; ; attempt++) {
+    let response;
+    try {
+      response = await client.post('/v1/social-posts', payload);
+    } catch (err) {
+      const status = err.response?.status;
+      if (status === 429 && attempt < 2) {
+        await sleep(1000 * (Number(err.response.headers?.['retry-after']) || 5));
+        continue;
+      }
+      const failure = new Error(formatError(err));
+      failure.rejected = [400, 401, 403, 404, 413, 422, 429].includes(status);
+      throw failure;
+    }
+    const postId = String((response.data?.data ?? response.data)?.id ?? '');
+    if (!postId) throw new Error('Respons PostForme tanpa post ID');
+    const post = { ...buildCachedPost(postId, accounts), caption: payload.caption || '',
+      scheduledAt: payload.scheduled_at || new Date(Date.now()).toISOString() };
+    _postResultCache.set(postId, { post, savedAt: Date.now() });
+    _saveCacheToDisk();
+    return postId;
+  }
+}
+
+const feedChecks = new Map();
+const FEED_CHECK_DELAY = 3 * 60_000;
+
+async function verifyTikTokResult(postId, account) {
+  const network = account.network || _postResultCache.get(postId)?.post?.socialAccounts?.find(a => a.id === account.id)?.network;
+  const published = account.status === 'published';
+  const ambiguous = needsTikTokVerification(network, account.error);
+  if (network !== 'tiktok' && !ambiguous) return account;
+  const direct = String(account.url || '').match(/^https:\/\/(?:www\.|m\.)?tiktok\.com\/(?:@[^/?#]+\/)?(?:video|photo)\/(\d+)(?:[/?#]|$)/i);
+  // A publish operation ID, even if numeric, cannot identify a public video.
+  account = { ...account, network: network || 'tiktok', platformPostId: direct?.[1] || null, url: direct ? account.url : '' };
+  const cached = _postResultCache.get(postId)?.post?.socialAccounts?.find(a => a.id === account.id && a.feedConfirmed);
+  if (cached) return cached;
+  if ((published && direct) || (!published && !ambiguous)) return account;
+  const key = JSON.stringify([postId, account.id]);
+  const uncertain = published ? account : { ...account, status: 'unknown' };
+  if (!account.id || !postId) return uncertain;
+  const now = Date.now();
+  const next = feedChecks.get(key);
+  if ((!published && next == null) || next > now) {
+    if (next == null) feedChecks.set(key, now + FEED_CHECK_DELAY);
+    return uncertain;
+  }
+  feedChecks.set(key, now + FEED_CHECK_DELAY);
+  const submitted = _postResultCache.get(postId)?.post;
+  const url = matchTikTokFeed(await getAccountFeed(account.id), postId, account,
+    { caption: submitted?.caption, scheduledAt: Date.parse(submitted?.scheduledAt || '') });
+  if (!url) return uncertain;
+  const confirmed = { ...account, status: 'published', url, platformPostId: url.match(/\/(?:video|photo)\/(\d+)/i)[1], feedConfirmed: true };
+  const prior = _postResultCache.get(postId)?.post || { id: postId, socialAccounts: [] };
+  const socialAccounts = prior.socialAccounts.filter(a => a.id !== account.id).concat(confirmed);
+  _postResultCache.set(postId, { post: { ...prior, socialAccounts, accountStatusesVerified: true,
+    status: aggregateStatus(socialAccounts) }, savedAt: Date.now() });
+  _saveCacheToDisk();
+  feedChecks.delete(key);
+  return confirmed;
+}
+
+function aggregateStatus(accounts) {
+  if (!accounts.length || accounts.some(a => ['pending','unknown'].includes(a.status))) return 'pending';
+  return accounts.every(a => a.status === 'failed') ? 'failed' : 'published';
 }
 
 // ─── Post status ─────────────────────────────────────────────────────────────
@@ -618,17 +692,17 @@ function normalizePost(raw) {
   const socialAccounts = results.map((r) => {
     const rawStatus = (r.status || '').toLowerCase();
     const normalStatus =
-      rawStatus === 'success' || rawStatus === 'published' || rawStatus === 'processed'
+      r.success === true || rawStatus === 'success' || rawStatus === 'published'
         ? 'published'
-        : rawStatus === 'failed' || rawStatus === 'error'
+        : r.success === false || r.error || rawStatus === 'failed' || rawStatus === 'error'
           ? 'failed'
           : 'pending';
     return {
-      id: String(r.account_id ?? r.id ?? ''),
+      id: String(r.social_account_id ?? r.account_id ?? r.id ?? ''),
       network: toNetwork(r.platform ?? r.network ?? ''),
       username: r.username ?? r.account_username ?? r.name ?? '',
       status: normalStatus,
-      platformPostId: r.platform_post_id ?? r.platformPostId ?? r.post_id ?? r.external_id ?? null,
+      platformPostId: r.platform_post_id ?? r.platformPostId ?? r.external_id ?? null,
       url: r.post_url ?? r.url ?? r.link ?? '',
       error: r.error ?? r.message ?? null,
     };
@@ -676,68 +750,27 @@ export async function getPostResultsBatch(postIds) {
     };
 
     const allItems = [];
-    // Coba semua ID sekaligus dulu; kalau 400, coba per-chunk
-    const chunks = [];
-    if (ids.length <= CHUNK_SIZE) {
-      chunks.push(ids);
-    } else {
-      // Coba batch besar dulu sekali
+    for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + CHUNK_SIZE);
+      let offset = 0;
+      let previousPage;
       try {
-        let page = 1;
-        while (true) {
-          const res = await client.get('/v1/social-post-results', {
-            params: { post_id: ids, limit: PAGE_SIZE, page },
-            paramsSerializer,
+        for (;;) {
+          const { data } = await client.get('/v1/social-post-results', {
+            params: { post_id: chunk, limit: PAGE_SIZE, offset }, paramsSerializer,
           });
-          const body = res.data;
-          const items = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
-          allItems.push(...items);
-          if (items.length < PAGE_SIZE) break;
-          page++;
-          if (page > 10) break;
+          const items = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
+          const signature = items.map(r => [r.id, r.post_id, r.social_account_id].join('/')).join('|');
+          if (!items.length || signature === previousPage) break;
+          previousPage = signature;
+          allItems.push(...items.filter(r => chunk.includes(String(r.post_id))));
+          offset += items.length;
+          if (data?.meta?.total != null && offset >= data.meta.total) break;
+          if (!data?.meta?.next && items.length < PAGE_SIZE) break;
         }
-      } catch (batchErr) {
-        const status = batchErr?.response?.status ?? 0;
-        if (status === 400 || status === 422) {
-          // Batch ditolak — fallback ke chunk kecil
-          const errBody = batchErr?.response?.data;
-          log.warn({ count: ids.length, errBody }, `[PostForme] getPostResultsBatch ${status} — fallback chunk ${CHUNK_SIZE}`);
-          for (let i = 0; i < ids.length; i += CHUNK_SIZE) chunks.push(ids.slice(i, i + CHUNK_SIZE));
-        } else {
-          throw batchErr;
-        }
-      }
-      // Batch 200 tapi kosong — API mungkin abaikan filter untuk banyak ID; fallback ke chunk
-      if (!allItems.length && !chunks.length) {
-        log.warn({ count: ids.length }, '[PostForme] getPostResultsBatch batch kosong — fallback chunk kecil');
-        for (let i = 0; i < ids.length; i += CHUNK_SIZE) chunks.push(ids.slice(i, i + CHUNK_SIZE));
-      }
-    }
-
-    // Proses chunk yang perlu di-fetch
-    for (const chunk of chunks) {
-      try {
-        let page = 1;
-        while (true) {
-          const res = await client.get('/v1/social-post-results', {
-            params: { post_id: chunk, limit: PAGE_SIZE, page },
-            paramsSerializer,
-          });
-          const body = res.data;
-          const items = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
-          allItems.push(...items);
-          if (items.length < PAGE_SIZE) break;
-          page++;
-          if (page > 10) break;
-        }
-      } catch (chunkErr) {
-        const chunkStatus = chunkErr?.response?.status ?? 0;
-        if (chunkStatus === 400 || chunkStatus === 404) {
-          // Post mungkin sudah dihapus PostForme — skip chunk ini, lanjut ke cache fallback
-          log.warn({ chunkSize: chunk.length, status: chunkStatus }, `[PostForme] chunk ${chunkStatus} — skip (post mungkin sudah dihapus)`);
-        } else {
-          throw chunkErr;
-        }
+      } catch (err) {
+        if (![400, 404].includes(err.response?.status)) throw err;
+        log.warn({size:chunk.length, status:err.response.status}, '[PostForme] Hasil belum tersedia');
       }
     }
 
@@ -747,7 +780,7 @@ export async function getPostResultsBatch(postIds) {
       for (const id of ids) {
         const entry = _postResultCache.get(id);
         if (entry?.post?.socialAccounts?.length) {
-          fromCache.set(id, entry.post.socialAccounts);
+          fromCache.set(id, await Promise.all(entry.post.socialAccounts.map(a => verifyTikTokResult(id, a))));
         }
       }
       if (fromCache.size > 0) {
@@ -764,24 +797,24 @@ export async function getPostResultsBatch(postIds) {
     const byPostId = new Map();
     for (const r of allItems) {
       const pid = String(r.post_id ?? '');
-      if (!pid) continue;
+      if (!ids.includes(pid)) continue;
       if (!byPostId.has(pid)) byPostId.set(pid, []);
       const acct = acctMap.get(String(r.social_account_id ?? ''));
-      const status = r.success === true ? 'published' : r.error ? 'failed' : 'pending';
-      byPostId.get(pid).push({
+      const status = r.success === true ? 'published' : (r.success === false || r.error) ? 'failed' : 'pending';
+      byPostId.get(pid).push(await verifyTikTokResult(pid, {
         id: String(r.social_account_id ?? ''),
-        network: acct?.network ?? '',
+        network: acct?.network || toNetwork(r.platform ?? r.network ?? ''),
         username: acct?.username ?? '',
         status,
-        platformPostId: r.platform_data?.id ?? null,
-        url: r.platform_data?.url ?? '',
+        platformPostId: r.platform_data?.id ?? r.platform_post_id ?? null,
+        url: r.platform_data?.url ?? r.post_url ?? r.url ?? r.link ?? '',
         error: r.error ?? null,
-      });
+      }));
     }
     // Deduplikasi per post: satu entri per social_account_id (ambil status terbaik)
     // API bisa mengembalikan akun yang sama berkali-kali via pagination
     // Tiebreaker saat status sama: pilih entry yang punya url/platformPostId
-    const _rank = { published: 3, failed: 2, pending: 1 };
+    const _rank = { published: 4, unknown: 3, failed: 2, pending: 1 };
     for (const [pid, accList] of byPostId) {
       const best = new Map();
       for (const acc of accList) {
@@ -803,7 +836,7 @@ export async function getPostResultsBatch(postIds) {
       if (!byPostId.has(id)) {
         const entry = _postResultCache.get(id);
         if (entry?.post?.socialAccounts?.length) {
-          byPostId.set(id, entry.post.socialAccounts);
+          byPostId.set(id, await Promise.all(entry.post.socialAccounts.map(a => verifyTikTokResult(id, a))));
         }
       }
     }
@@ -836,18 +869,18 @@ export async function getPostResults(postId) {
     const acctByExternal = new Map(accts.filter((a) => a.externalId).map((a) => [a.externalId, a]));
 
     let mismatches = 0;
-    const mapped = items.map((r) => {
+    const mapped = items.filter(r => !r.post_id || String(r.post_id) === String(postId)).map((r) => {
       const sid = String(r.social_account_id ?? '');
       const acct = acctMap.get(sid) ?? acctByExternal.get(sid);
       if (!acct) mismatches++;
-      const status = r.success === true ? 'published' : r.error ? 'failed' : 'pending';
+      const status = r.success === true ? 'published' : (r.success === false || r.error) ? 'failed' : 'pending';
       return {
         id: sid,
-        network: acct?.network ?? r.network ?? '',
+        network: acct?.network || toNetwork(r.platform ?? r.network ?? ''),
         username: acct?.username ?? r.username ?? r.account_username ?? '',
         status,
-        platformPostId: r.platform_data?.id ?? null,
-        url: r.platform_data?.url ?? '',
+        platformPostId: r.platform_data?.id ?? r.platform_post_id ?? null,
+        url: r.platform_data?.url ?? r.post_url ?? r.url ?? r.link ?? '',
         error: r.error ?? null,
       };
     });
@@ -860,7 +893,7 @@ export async function getPostResults(postId) {
         sampleCacheIds: accts.slice(0, 3).map((a) => a.id),
       }, '[PostForme] getPostResults: social_account_id tidak cocok dengan cache — username/network mungkin kosong');
     }
-    return mapped;
+    return Promise.all(mapped.map(a => verifyTikTokResult(postId, a)));
   } catch (err) {
     log.warn({ postId, err: err.message }, `[PostForme] getPostResults gagal: ${err.message}`);
     return [];
@@ -873,13 +906,24 @@ export async function getPost(postId) {
     const body = res.data?.data ?? res.data;
     const post = normalizePost(body);
 
+    if (post) {
+      const submitted = _postResultCache.get(postId)?.post;
+      post.caption ||= submitted?.caption || '';
+      post.scheduledAt ||= submitted?.scheduledAt || body.created_at || null;
+      post.socialAccounts = await Promise.all(post.socialAccounts.map(a => verifyTikTokResult(postId, a)));
+      post.accountStatusesVerified = true;
+    }
+
     // Jika socialAccounts kosong (PostForme masih memproses / belum hapus post),
     // coba getPostResults untuk ambil hasil nyata per-akun
-    if (post && post.socialAccounts?.length === 0) {
+    if (post && (!post.socialAccounts.length || post.socialAccounts.some(a => a.status === 'failed' && (!a.network || a.network === 'tiktok')))) {
       const results = await getPostResults(postId).catch(() => []);
       if (results.length > 0) {
         log.info({ postId, count: results.length }, '[PostForme] getPost socialAccounts kosong — dapat hasil dari getPostResults');
-        const enrichedPost = { ...post, socialAccounts: results };
+        const byId = new Map(post.socialAccounts.map(a => [a.id, a]));
+        for (const a of results) byId.set(a.id, a);
+        const socialAccounts = [...byId.values()];
+        const enrichedPost = { ...post, socialAccounts, status: aggregateStatus(socialAccounts) };
         _postResultCache.set(postId, { post: enrichedPost, savedAt: Date.now() });
         _saveCacheToDisk();
         return enrichedPost;
@@ -903,10 +947,10 @@ export async function getPost(postId) {
         log.info({ postId, count: results.length }, '[PostForme] getPost 404 — dapat hasil nyata dari getPostResults');
         const post = {
           id: postId,
-          status: results.some((r) => r.status === 'pending') ? 'pending' : 'published',
+          accountStatusesVerified: true, status: aggregateStatus(results),
           socialAccounts: results,
-          caption: '',
-          scheduledAt: null,
+          caption: _postResultCache.get(postId)?.post?.caption || '',
+          scheduledAt: _postResultCache.get(postId)?.post?.scheduledAt || null,
         };
         _postResultCache.set(postId, { post, savedAt: Date.now() });
         _saveCacheToDisk();
@@ -916,7 +960,9 @@ export async function getPost(postId) {
       const entry = _postResultCache.get(postId);
       if (entry) {
         log.info({ postId }, '[PostForme] getPost 404 — pakai cache (post sudah diproses)');
-        return entry.post ?? entry;
+        const cached = entry.post ?? entry;
+        const socialAccounts = await Promise.all(cached.socialAccounts.map(a => verifyTikTokResult(postId, a)));
+        return { ...cached, socialAccounts, status: aggregateStatus(socialAccounts) };
       }
     }
     throw new Error(`PostForme getPost gagal: ${formatError(err)}`);
@@ -941,7 +987,7 @@ export async function waitForPostsSettled(
       return (entry?.post?.socialAccounts ?? []).map((a) => ({ ...a, status: 'pending' }));
     });
 
-  // postIds yang sudah selesai diproses PostForme (POST endpoint return 404)
+  // Post ID dengan hasil terminal untuk semua akun.
   const settledPids = new Set();
 
   while (Date.now() < deadline) {
@@ -956,71 +1002,23 @@ export async function waitForPostsSettled(
       continue;
     }
 
-    // Update latest dengan hasil batch
-    for (const [pid, socialAccounts] of batchResults) {
-      if (!socialAccounts.length) continue;
-      const existing = latest.get(pid);
-      latest.set(pid, {
-        id: pid,
-        status: 'pending',
-        socialAccounts,
-        caption: existing?.caption ?? '',
-        scheduledAt: null,
-      });
-    }
-
-    // Cek settlement status per post (404 = PostForme hapus = semua selesai).
-    // Saat 429, langsung keluar loop — jangan tunggu 3s per post.
-    let rateLimited = false;
     for (const pid of postIds) {
-      if (settledPids.has(pid) || rateLimited) continue;
-      await sleep(150);
-      try {
-        const r = await client.get(`/v1/social-posts/${pid}`);
-        const body = r.data?.data ?? r.data;
-        const rawStatus = (body?.status || '').toLowerCase();
-        const isDone = rawStatus === 'success' || rawStatus === 'processed' || rawStatus === 'published';
-        if (isDone) {
-          // batchResults seringkali kosong (endpoint batch mungkin tidak support filter) —
-          // ambil hasil nyata per-post dari getPostResults sebelum simpan ke cache
-          let accs = batchResults.get(pid) ?? latest.get(pid)?.socialAccounts ?? [];
-          if (!accs.length) {
-            accs = await getPostResults(pid).catch(() => []);
-          }
-          const settled = {
-            id: pid, status: 'published',
-            socialAccounts: accs.map((a) => ({ ...a, status: a.status === 'failed' ? 'failed' : 'published' })),
-            caption: '', scheduledAt: null,
-          };
-          latest.set(pid, settled);
-          settledPids.add(pid);
-          _postResultCache.set(pid, { post: settled, savedAt: Date.now() });
-          _saveCacheToDisk();
+      const cached = _postResultCache.get(pid)?.post;
+      const accounts = new Map((cached?.socialAccounts || []).map(a => [a.id, a]));
+      for (const account of batchResults.get(pid) || []) {
+        const previous = accounts.get(account.id);
+        if (account.status !== 'pending' || !previous || previous.status === 'pending') {
+          accounts.set(account.id, account);
         }
-      } catch (err) {
-        const errStatus = err.response?.status;
-        if (errStatus === 404) {
-          const cached = _postResultCache.get(pid);
-          // Coba getPostResults dulu untuk data nyata — lebih baik dari cache kosong
-          let accs = batchResults.get(pid) ?? cached?.post?.socialAccounts ?? [];
-          if (!accs.length) {
-            accs = await getPostResults(pid).catch(() => []);
-          }
-          const fallback = {
-            id: pid, status: 'published',
-            socialAccounts: accs.map((a) => ({ ...a, status: 'published' })),
-            caption: '', scheduledAt: null,
-          };
-          latest.set(pid, fallback);
-          settledPids.add(pid);
-          _postResultCache.set(pid, { post: fallback, savedAt: Date.now() });
-          _saveCacheToDisk();
-        } else if (errStatus === 429) {
-          rateLimited = true; // skip sisa post — tunggu interval
-        }
-        // error lain: lanjut ke post berikutnya
       }
+      const socialAccounts = [...accounts.values()];
+      const status = aggregateStatus(socialAccounts);
+      const post = { ...cached, id: pid, status, socialAccounts, accountStatusesVerified: true };
+      latest.set(pid, post);
+      if (status !== 'pending') settledPids.add(pid);
+      _postResultCache.set(pid, { post, savedAt: Date.now() });
     }
+    _saveCacheToDisk();
 
     const allPosts = postIds.map((id) => latest.get(id) ?? null).filter(Boolean);
     const allAcc = allPosts.flatMap((p) => p?.socialAccounts ?? []);
@@ -1031,12 +1029,12 @@ export async function waitForPostsSettled(
       onProgress({
         published: reportAcc.filter((a) => a.status === 'published').length,
         failed: reportAcc.filter((a) => a.status === 'failed').length,
-        pending: reportAcc.filter((a) => a.status === 'pending').length,
+        pending: reportAcc.filter((a) => ['pending','unknown'].includes(a.status)).length,
         total: reportAcc.length,
         elapsedMs: Date.now() - startMs,
         publishedAccounts: reportAcc.filter((a) => a.status === 'published').map(toInfo),
         failedAccounts: reportAcc.filter((a) => a.status === 'failed').map(toInfo),
-        pendingAccounts: reportAcc.filter((a) => a.status === 'pending').map(toInfo),
+        pendingAccounts: reportAcc.filter((a) => ['pending','unknown'].includes(a.status)).map(toInfo),
       });
     }
 
@@ -1052,13 +1050,7 @@ export async function waitForPostsSettled(
     const live = latest.get(id);
     if (live?.socialAccounts?.length) return live;
     const entry = _postResultCache.get(id);
-    if (entry?.post) {
-      return {
-        ...entry.post,
-        status: 'pending',
-        socialAccounts: entry.post.socialAccounts.map((a) => ({ ...a, status: 'pending' })),
-      };
-    }
+    if (entry?.post) return entry.post;
     return live ?? null;
   }).filter(Boolean);
 }
@@ -1150,15 +1142,32 @@ export async function getMultiAccountFeed(socialAccountIds) {
   return result;
 }
 
+function extractValidTikHandleFromLocation(loc) {
+  const m = String(loc || '').match(/tiktok\.com\/@([^/?#]+)\/video\/(\d+)/i);
+  if (!m) return null;
+  const handle = m[1];
+  if (!handle || handle.includes(' ') || handle.includes('%') || !/^[\x00-\x7F]+$/.test(handle)) return null;
+  if (handle.toLowerCase() === 'username') return null;
+  return `https://www.tiktok.com/@${handle}/video/${m[2]}`;
+}
+
 /**
- * Resolve URL TikTok format /video/{id} ke /@username/video/{id} dengan mengikuti redirect.
- * Return URL yang sudah ada @username, atau null kalau gagal/diblokir.
+ * Resolve URL TikTok format /video/{id} ke /@username/video/{id}.
+ * Strategi berjenjang:
+ *   1. Redirect check (Googlebot UA)
+ *   2. TikTok oEmbed API (author_unique_id / author_url)
+ *   3. Redirect check (Browser UA)
+ * Return URL yang sudah ada @handle asli, atau null kalau gagal/diblokir.
  * @param {string} shortUrl
  * @returns {Promise<string|null>}
  */
 export async function resolveTikTokVideoUrl(shortUrl, { timeout = 8000 } = {}) {
   if (!shortUrl || shortUrl.includes('/@')) return null;
-  if (!/tiktok\.com\/video\/\d+/i.test(shortUrl)) return null;
+  const vidMatch = shortUrl.match(/tiktok\.com\/video\/(\d+)/i);
+  if (!vidMatch) return null;
+  const videoId = vidMatch[1];
+
+  // 1. Redirect check dengan Googlebot UA
   try {
     const res = await axios.get(shortUrl, {
       maxRedirects: 0,
@@ -1166,15 +1175,46 @@ export async function resolveTikTokVideoUrl(shortUrl, { timeout = 8000 } = {}) {
       validateStatus: (s) => s >= 200 && s < 400,
       headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' },
     });
-    const loc = String(res.headers?.location ?? '');
-    const m = loc.match(/tiktok\.com\/@([^/?#]+)\/video\/(\d+)/i);
-    if (m) return `https://www.tiktok.com/@${m[1]}/video/${m[2]}`;
+    const resolved = extractValidTikHandleFromLocation(res.headers?.location);
+    if (resolved) return resolved;
   } catch (err) {
-    // axios melempar error untuk 3xx kalau maxRedirects: 0 — ambil Location dari error response
-    const loc = String(err.response?.headers?.location ?? '');
-    const m = loc.match(/tiktok\.com\/@([^/?#]+)\/video\/(\d+)/i);
-    if (m) return `https://www.tiktok.com/@${m[1]}/video/${m[2]}`;
+    const resolved = extractValidTikHandleFromLocation(err.response?.headers?.location);
+    if (resolved) return resolved;
   }
+
+  // 2. Fallback: TikTok oEmbed API (tidak butuh redirect, jarang diblokir)
+  try {
+    const oembedUrl = `https://www.tiktok.com/oembed?url=${encodeURIComponent(`https://www.tiktok.com/video/${videoId}`)}`;
+    const res = await axios.get(oembedUrl, {
+      timeout,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36' },
+    });
+    const data = res.data || {};
+    let handle = String(data.author_unique_id || '').replace(/^@/, '').trim();
+    if (!handle && data.author_url) {
+      const m = String(data.author_url).match(/tiktok\.com\/@([^/?#]+)/i);
+      if (m) handle = m[1];
+    }
+    if (handle && !handle.includes(' ') && !handle.includes('%') && /^[\x00-\x7F]+$/.test(handle) && handle.toLowerCase() !== 'username') {
+      return `https://www.tiktok.com/@${handle}/video/${videoId}`;
+    }
+  } catch { /* lanjut ke fallback berikutnya */ }
+
+  // 3. Fallback: Redirect check dengan Browser UA
+  try {
+    const res = await axios.get(shortUrl, {
+      maxRedirects: 0,
+      timeout,
+      validateStatus: (s) => s >= 200 && s < 400,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36' },
+    });
+    const resolved = extractValidTikHandleFromLocation(res.headers?.location);
+    if (resolved) return resolved;
+  } catch (err) {
+    const resolved = extractValidTikHandleFromLocation(err.response?.headers?.location);
+    if (resolved) return resolved;
+  }
+
   return null;
 }
 

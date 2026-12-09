@@ -1,3 +1,4 @@
+import { getRuntime, setRuntime } from '../utils/runtimeStore.js';
 import { Telegraf, Markup } from 'telegraf';
 import { env } from '../config/env.js';
 import { formatWibDateTime, getWibDayKey, nowIsoUtc } from '../utils/wibTime.js';
@@ -42,6 +43,7 @@ import {
 } from '../utils/session.js';
 import { ensureSpreadsheetReady } from './spreadsheetSetup.js';
 import {
+  repairVerifiedLinks,
   recordPublishResultsToSheet,
   refreshPublishResultsInSheet,
   scheduleSheetRefresh,
@@ -56,9 +58,11 @@ import {
   writeLinksToRightmostColumn,
   readPublishedLinksFromDailyTab,
   writeProfileLinksToSheet,
-  fixTikTokLinksInSheet,
   fixLinksInSheet,
   getPublishContextsForToday,
+  setAutoFixLinksCallback,
+  markAutoFixLinksRan,
+  resetAutoFixLinksCooldown,
 } from './sheets.js';
 import {
   savePublishArchive,
@@ -203,8 +207,10 @@ import {
   listCaptions,
 } from '../utils/captionLibrary.js';
 import { createLogger } from '../utils/logger.js';
-import { buildProfileUrl } from '../utils/platformUrl.js';
-import { generateOAuthUrl, POSTFORME_PLATFORMS, listSocialAccounts as listPostformeAccounts, getMultiAccountFeed, getAccountFeed, batchResolveTikTokUrls, getPostResultsBatch } from './postforme.js';
+import { buildProfileUrl, buildLivePostUrl } from '../utils/platformUrl.js';
+import { dataPath } from '../utils/dataPath.js';
+import { openPublishJob, jobMedia, discardMedia, reconcileUnknownBatches, dispatchJob, listJobs, recordOnce, recorded, jobBatches, jobReport } from '../utils/publishJournal.js';
+import { lookupPostByReference, planPostformeBatches, sendPostformeBatch, uploadMediaForTargets as uploadPostformeMedia, generateOAuthUrl, POSTFORME_PLATFORMS, listSocialAccounts as listPostformeAccounts, getMultiAccountFeed, getAccountFeed, getPostResultsBatch } from './postforme.js';
 import { saveHandle as saveTikHandle, getAllHandles as getAllTikHandles } from '../utils/tikHandleCache.js';
 import { listSocialAccounts as listWoopsocialAccounts } from './woopsocial.js';
 
@@ -671,7 +677,7 @@ function groupAccountsByNetwork(accounts) {
  * @param {string[]} socialAccountIds
  */
 async function getImageToVideoTargets(socialAccountIds) {
-  const accounts = await listSocialAccounts();
+  const accounts = await getCachedAccounts();
   const selected = accounts.filter((a) => socialAccountIds.includes(a.id));
   const nets = [
     ...new Set(
@@ -679,6 +685,40 @@ async function getImageToVideoTargets(socialAccountIds) {
     ),
   ];
   return nets.filter((n) => isImageToVideoNetwork(n));
+}
+
+function favoriteKey(ctx) {
+  return `favoriteAccounts:${ctx.chat.id}:${getActivePublisher()}`;
+}
+
+async function showFavorites(ctx, editing = false, page = 0) {
+  const accounts = await getCachedAccounts();
+  const favorites = new Set(getRuntime(favoriteKey(ctx)) || []);
+  const pool = editing ? accounts : accounts.filter((a) => favorites.has(a.id));
+  const selected = new Set(getSession(ctx.chat.id).favoriteTargets || []);
+  const mode = editing ? 'edit' : 'pick';
+  const pages = Math.max(1, Math.ceil(pool.length / 10));
+  page = Math.min(page, pages - 1);
+  const rows = pool.slice(page * 10, page * 10 + 10).map((a) => {
+    const checked = (editing ? favorites : selected).has(a.id);
+    return [Markup.button.callback(
+      `${checked ? '✅' : '☐'} ${a.network} · ${a.username || a.id}`,
+      `fav:${mode}:${page}:${a.id}`
+    )];
+  });
+  const nav = [];
+  if (page > 0) nav.push(Markup.button.callback('‹ Sebelumnya', `fav:${mode}:${page - 1}`));
+  if (page + 1 < pages) nav.push(Markup.button.callback('Berikutnya ›', `fav:${mode}:${page + 1}`));
+  if (nav.length) rows.push(nav);
+  const count = pool.filter((a) => selected.has(a.id)).length;
+  if (!editing && count) rows.push([Markup.button.callback(`Lanjut dengan ${count} akun`, 'fav:done')]);
+  rows.push([editing
+    ? Markup.button.callback('Selesai mengatur', 'target:favorites')
+    : Markup.button.callback('⚙️ Atur Akun Jagoan', 'fav:edit:0')]);
+  rows.push([Markup.button.callback('« Kembali ke platform', 'target:back')]);
+  const message = editing ? 'Centang akun jagoan. Perubahan langsung tersimpan.'
+    : pool.length ? '⭐ Akun Jagoan — centang target publish.' : 'Belum ada akun jagoan yang tersedia. Ketuk Atur Akun Jagoan untuk memilih.';
+  await ctx.editMessageText(message, Markup.inlineKeyboard(rows));
 }
 
 async function showTargetPicker(ctx) {
@@ -713,6 +753,7 @@ async function showTargetPicker(ctx) {
         'target:multi'
       ),
     ],
+    [Markup.button.callback('⭐ Akun Jagoan', 'target:favorites')],
     [Markup.button.callback('🎲 Acak per platform (ketik jumlah)', 'target:random')],
   ];
 
@@ -778,7 +819,7 @@ async function getExcludeIdsForRandomPick(chatId) {
   try {
     const skipUsernames = loadSkipList();
     if (skipUsernames.length) {
-      const allAccounts = await listSocialAccounts();
+      const allAccounts = await getCachedAccounts();
       const skipIds = resolveSkipIds(skipUsernames, allAccounts);
       exclude = [...new Set([...exclude, ...skipIds])];
     }
@@ -854,7 +895,7 @@ async function handleRandomAccountPick(ctx, text) {
     { parse_mode: 'Markdown' }
   );
 
-  let accounts = await listSocialAccounts();
+  let accounts = await getCachedAccounts();
 
   // Filter ke grup jika dari:namagrup dipakai
   if (groupFilter) {
@@ -1039,7 +1080,7 @@ async function handleNamedAccountPick(ctx, text) {
 
   await safeReply(ctx, '⏳ Mencocokkan akun by name…', { parse_mode: 'Markdown' });
 
-  const accounts = await listSocialAccounts();
+  const accounts = await getCachedAccounts();
 
   // Resolve akun manual (jika ada)
   const manualResult = parsed ? resolveNamedPick(accounts, parsed) : { accountIds: [], picked: [], notFound: [], ambiguous: [] };
@@ -1173,7 +1214,7 @@ function accountPickerMessage(network, selectedSize, total) {
  * @param {{ edit?: boolean }} [options]
  */
 async function showNetworkAccountPicker(ctx, network, options = {}) {
-  const accounts = await listSocialAccounts();
+  const accounts = await getCachedAccounts();
   const filtered = accounts.filter((a) => (a.network || '').toLowerCase() === network);
   if (!filtered.length) {
     await ctx.reply('Tidak ada akun di platform ini.');
@@ -1216,7 +1257,7 @@ async function refreshAccountPicker(ctx) {
   const network = session.accountPickNetwork;
   if (!network) return;
 
-  const accounts = await listSocialAccounts();
+  const accounts = await getCachedAccounts();
   const filtered = accounts.filter(
     (a) => (a.network || '').toLowerCase() === network
   );
@@ -1236,7 +1277,7 @@ async function refreshAccountPicker(ctx) {
 async function finalizeTargetSelection(ctx, accountIds, label) {
   await ack(ctx);
   const session = getSession(ctx.chat.id);
-  const allAccounts = await listSocialAccounts();
+  const allAccounts = await getCachedAccounts();
   const uniqueIds = [...new Set(accountIds)];
   const selected = allAccounts.filter((a) => uniqueIds.includes(a.id));
   const networks = [
@@ -1267,7 +1308,7 @@ async function finalizeTargetSelection(ctx, accountIds, label) {
 }
 
 async function showGlobalAccountPicker(ctx) {
-  const accounts = await listSocialAccounts();
+  const accounts = await getCachedAccounts();
   if (!accounts.length) {
     await ctx.reply('Belum ada akun di publisher.');
     return;
@@ -1323,7 +1364,7 @@ async function refreshGlobalAccountPicker(ctx) {
     return refreshAccountPicker(ctx);
   }
 
-  const accounts = await listSocialAccounts();
+  const accounts = await getCachedAccounts();
   const selected = new Set(session.accountPickSelected || []);
   const rows = accounts.map((a) => {
     const net = (a.network || '').toLowerCase();
@@ -1727,6 +1768,17 @@ async function processIncomingDriveLink(ctx, linkText) {
 }
 
 async function handlePublishCommand(ctx) {
+  // Guard early: jika batch lain sedang berjalan, tolak sebelum flow dimulai.
+  const _existingSession = getSession(ctx.chat.id);
+  if (_existingSession.publishingSince && Date.now() - _existingSession.publishingSince < 15 * 60_000) {
+    await ctx
+      .reply(
+        '⏳ Masih mempublish batch sebelumnya. Tunggu sampai laporan keluar atau ketik /cancel kalau yakin batch lama sudah selesai.'
+      )
+      .catch(() => {});
+    return;
+  }
+
   updateSession(ctx.chat.id, { step: 'awaiting_media' });
   const pub = getActivePublisher();
   const pubLabel = pub === 'postforme' ? '🟣 PostForme' : '🔵 Woopsocial';
@@ -2040,7 +2092,8 @@ async function handleRetryPublish(ctx, options = {}) {
 
   let retryIds =
     send && forcedRetryIds?.length
-      ? forcedRetryIds
+      ? forcedRetryIds.filter(id => scoped.some(a => a.accountId === id) &&
+          !scoped.some(a => a.accountId === id && ['unknown','published'].includes(a.status)))
       : collectRetryAccountIds(plan, { includeWait: false });
 
   if (usernames.length) {
@@ -2204,7 +2257,7 @@ async function handleRetryPublish(ctx, options = {}) {
 
   await ack(ctx, `Retry ${retryIds.length} akun…`);
 
-  const allAccounts = await listSocialAccounts();
+  const allAccounts = await getCachedAccounts();
   const selected = allAccounts.filter((a) => retryIds.includes(a.id));
   const networks = [
     ...new Set(
@@ -2240,6 +2293,67 @@ async function handleRetryPublish(ctx, options = {}) {
   });
 
   await runPublish(ctx);
+}
+
+const journalRoot = dataPath('postforme-jobs/' + env.telegramBotToken.split(':')[0]);
+const activeJournalJobs = new Set();
+
+async function stagePostformeJob(job, uploaded) {
+  const ids = job.accounts.map(a => a.id);
+  const mediaByNetwork = uploaded || (await uploadPostformeMedia(jobMedia(job), ids, {
+    carouselMode: job.carouselMode, preUploadedUrls: job.preUploadedUrls,
+  })).byNetwork;
+  const batches = await planPostformeBatches({ baseCaption: job.caption, captionsByNetwork: job.captionsByNetwork,
+    mediaByNetwork, accounts: job.accounts, socialAccountIds: ids, scheduledAt: job.scheduledAt, staggerMs: job.staggerMs });
+  if (!batches.length || batches.some(b => !b.payload.media?.length)) throw new Error('Media job belum lengkap');
+  batches.forEach((batch, i) => { batch.payload.external_id = 'smm-' + job.id + '-' + i; });
+  recordOnce(job.dir, 'plan', batches);
+  discardMedia(job);
+}
+
+export async function recoverPublishJobs(bot) {
+  for (const job of listJobs(journalRoot)) {
+    if (activeJournalJobs.has(job.id) || recorded(job.dir, 'reported')) continue;
+    activeJournalJobs.add(job.id);
+    try {
+      if (!jobBatches(job.dir)) await stagePostformeJob(job);
+      await dispatchJob(job.dir, sendPostformeBatch);
+      await reconcileUnknownBatches(job.dir, lookupPostByReference).catch(err => log.warn({err:err.message}, '[Bot] Lookup referensi tertunda'));
+      const report = await jobReport(job, getPostResultsBatch);
+      if (getDailyTabName(job.createdAt) === getDailyTabName()) {
+        const used = jobBatches(job.dir).filter(b => b.outcome?.status !== 'failed');
+        markAccountsUsedForToday(job.chatId, used.flatMap(b => b.payload.social_accounts));
+      }
+
+      if (report.settled && !recorded(job.dir, 'telegram-final')) {
+        try {
+          await replyTelegramLong({
+            reply: (msg, opts) => bot.telegram.sendMessage(job.chatId, msg, opts),
+            replyWithDocument: file => bot.telegram.sendDocument(job.chatId, file),
+          }, report.text);
+          recordOnce(job.dir, 'telegram-final', true);
+        } catch (err) {
+          log.warn({job: job.id, err: err.message}, '[Bot] Laporan Telegram akan dicoba lagi');
+        }
+      }
+      if (report.accepted.length && !recorded(job.dir, 'sheet-final')) {
+        if (getActivePublisher() !== 'postforme') continue;
+        const ids = report.accepted.map(b => b.outcome.postId);
+        registerPublishContext(ids, report.accepted.flatMap(b => b.payload.social_accounts),
+          job.caption, job.createdAt, { instructionId: job.id, folderName: job.folderName, targetLabel: job.targetLabel });
+        await refreshPublishResultsInSheet({
+          postIds: ids, posts: report.posts,
+          expectedAccountIds: report.accepted.flatMap(b => b.payload.social_accounts),
+          timestamp: job.createdAt, baseCaption: job.caption, folderName: job.folderName,
+          targetLabel: job.targetLabel, publisher: 'postforme',
+        });
+      }
+      if (report.settled && report.accepted.length) recordOnce(job.dir, 'sheet-final', true);
+      if (report.settled && recorded(job.dir, 'telegram-final')) recordOnce(job.dir, 'reported', {text:report.text});
+    } catch (err) {
+      log.warn({ job: job.id, err: err.message }, '[Bot] Pemulihan/laporan job tertunda');
+    } finally { activeJournalJobs.delete(job.id); }
+  }
 }
 
 async function runPublish(ctx, scheduledAt) {
@@ -2330,7 +2444,7 @@ async function runPublish(ctx, scheduledAt) {
   }
 
   if (!String(session.caption || '').trim()) {
-    const accounts = await listSocialAccounts();
+    const accounts = await getCachedAccounts();
     const selected = accounts.filter((a) =>
       (session.selectedAccountIds || []).includes(a.id)
     );
@@ -2424,13 +2538,26 @@ async function runPublish(ctx, scheduledAt) {
       );
     }
 
+    // Detach di sini — uploadMediaForTargets (konversi video) bisa >10 menit,
+    // lebih dari Telegraf handlerTimeout. Handler selesai, kerja berat di background.
+    const chatId = ctx.chat.id;
+    const telegram = ctx.telegram;
+    const bgCtx = {
+      chat: { id: chatId },
+      reply: (text, opts) => telegram.sendMessage(chatId, text, opts),
+      telegram,
+      replyWithDocument: file => telegram.sendDocument(chatId, file),
+    };
+    let journalJob;
+    void (async () => { try {
+
     // Snapshot semua field session yang masih dibutuhkan SETELAH publishBulk
     // (record sheets, mark used, scheduling refresh, follow-up poll).
     // Tanpa snapshot: clearSessionContent menghapus session.* lebih cepat
     // dari pemakaian → expectedAccountIds undefined → Sheets tidak ter-record
     // dengan benar dan markAccountsUsedForToday tidak mengisi exclude list
     // sehingga /random berikutnya bisa memilih akun yang sama lagi.
-    const poolAccounts = await listSocialAccounts();
+    const poolAccounts = await getCachedAccounts();
     const instructionTargets = countTargetsByNetwork(
       session.selectedAccountIds || [],
       poolAccounts
@@ -2451,15 +2578,44 @@ async function runPublish(ctx, scheduledAt) {
       requestedCounts: session.requestedCounts || {},
     };
 
+    // Reset cooldown supaya auto fixlinks bisa jalan lagi untuk batch baru ini
+    resetAutoFixLinksCooldown();
+
+    // Kalau semua file sudah kehilangan buffer dan id (Telegram upload setelah publish pertama),
+    // re-use URL PostForme yang disimpan dari upload sebelumnya
+    const _noUploadable = snapshot.mediaFiles.every((f) => !f.buffer && !f.id);
+    const _preUrls = _noUploadable ? (session.pfUploadedUrls || null) : null;
+
+    if (_runPub === 'postforme') {
+      const targets = new Set(snapshot.selectedAccountIds);
+      const accounts = poolAccounts.filter(a => targets.has(a.id)).map(({ id, network, username }) => ({ id, network, username }));
+      if (accounts.length !== targets.size) throw new Error('Daftar akun target tidak lengkap');
+      const messageId = ctx.callbackQuery?.message?.message_id || ctx.message?.message_id || ctx.update?.update_id;
+      const job = openPublishJob(journalRoot, JSON.stringify([ctx.botInfo?.id || ctx.telegram.token?.split(':')[0], chatId, messageId, snapshot.idempotencyKey]), {
+        chatId, accounts, caption: snapshot.caption, captionsByNetwork: session.captionsByNetwork,
+        scheduledAt, staggerMs: snapshot.publishStaggerMs, folderName: snapshot.folderName,
+        targetLabel: snapshot.targetLabel, carouselMode: !!session.carouselMode, preUploadedUrls: _preUrls,
+      }, snapshot.mediaFiles);
+      if (!job.created) {
+        updateSession(chatId, { step: 'idle', publishingSince: undefined });
+        await bgCtx.reply('Job ' + job.id + ' sudah tercatat. Cek /jobstatus.');
+        return;
+      }
+      journalJob = job;
+      activeJournalJobs.add(job.id);
+      await bgCtx.reply('Job ' + job.id + ' diterima · ' + accounts.length + ' target. ' +
+        Object.entries(instructionTargets).map(([net,n]) => net + ' ' + n).join(', ') + '. Cek /jobstatus.').catch(() => {});
+    }
+
     const {
       byNetwork: mediaByNetwork,
       imageToVideoNetworks,
       imageToVideoSilent,
       tiktokNormalized,
-    } = await uploadMediaForTargets(
+    } = await (journalJob ? uploadPostformeMedia : uploadMediaForTargets)(
       snapshot.mediaFiles,
       snapshot.selectedAccountIds,
-      { carouselMode: !!session.carouselMode }
+      { carouselMode: !!session.carouselMode, preUploadedUrls: _preUrls }
     );
 
     // Buffer sudah diterima Woopsocial — bebaskan segera supaya GC bisa collect
@@ -2468,13 +2624,33 @@ async function runPublish(ctx, scheduledAt) {
     if (_liveSess.mediaFiles) { for (const f of _liveSess.mediaFiles) { f.buffer = undefined; } }
     if (_liveSess.pendingReplacement?.mediaFiles) { for (const f of _liveSess.pendingReplacement.mediaFiles) { f.buffer = undefined; } }
 
+    // Simpan URL PostForme dari upload ini supaya fill-up bisa re-use tanpa re-upload
+    const _uploadedUrls = [...new Set(Object.values(mediaByNetwork).flat().map((m) => m.url).filter(Boolean))];
+    if (_uploadedUrls.length) updateSession(ctx.chat.id, { pfUploadedUrls: _uploadedUrls });
+
     const allMediaIds = Object.values(mediaByNetwork)
       .flat()
       .map((m) => m.id);
 
     // Stagger: jika delay set, publish per-network dengan scheduledAt berbeda
     let result;
-    if (snapshot.publishStaggerMs > 0 && !scheduledAt) {
+    if (journalJob) {
+      await stagePostformeJob(journalJob, mediaByNetwork);
+      await dispatchJob(journalJob.dir, sendPostformeBatch);
+      await reconcileUnknownBatches(journalJob.dir, lookupPostByReference).catch(err => log.warn({err:err.message}, '[Bot] Rekonsiliasi ditunda'));
+      const batches = jobBatches(journalJob.dir);
+      const accepted = batches.filter(b => b.outcome?.postId);
+      result = { postIds: accepted.map(b => b.outcome.postId), batchCount: accepted.length,
+        accountCount: accepted.reduce((n,b) => n + b.accounts.length, 0) };
+      if (accepted.length !== batches.length) {
+        await bgCtx.reply('Sebagian pengiriman perlu diperiksa. Cek /jobstatus.').catch(() => {});
+      }
+      snapshot.selectedAccountIds = accepted.flatMap(b => b.payload.social_accounts);
+      if (!accepted.length) {
+        updateSession(chatId, { step: 'idle', publishingSince: undefined });
+        return;
+      }
+    } else if (snapshot.publishStaggerMs > 0 && !scheduledAt) {
       const netGroups = {};
       for (const id of snapshot.selectedAccountIds) {
         const a = poolAccounts.find((ac) => ac.id === id);
@@ -2523,7 +2699,7 @@ async function runPublish(ctx, scheduledAt) {
       });
     }
 
-    const publishTimestamp = nowIsoUtc();
+    const publishTimestamp = journalJob?.createdAt || nowIsoUtc();
     const lastPublish = {
       mediaFiles: snapshot.mediaFiles,
       caption: snapshot.caption,
@@ -2542,7 +2718,8 @@ async function runPublish(ctx, scheduledAt) {
     // ANTI-DUPLIKAT: catat akun yang dipakai SEGERA setelah publishBulk
     // berhasil (jangan tunggu polling selesai), plus invalidate cache
     // "touched today" supaya /random berikutnya tidak memilih akun yang sama.
-    markAccountsUsedForToday(ctx.chat.id, snapshot.selectedAccountIds);
+    markAccountsUsedForToday(ctx.chat.id, journalJob ? jobBatches(journalJob.dir)
+      .filter(b => b.outcome?.status !== 'failed').flatMap(b => b.payload.social_accounts) : snapshot.selectedAccountIds);
     clearPublishedTodayCache();
     clearQuotaCache();
 
@@ -2582,13 +2759,15 @@ async function runPublish(ctx, scheduledAt) {
     const postIdLine = result.postIds.join(', ') || '—';
 
     if (scheduledAt) {
-      await ctx.reply(
+      await telegram.sendMessage(
+        chatId,
         `✅ Post dijadwalkan (${scheduledAt})\n` +
           `Target: ${targetInfo}\n` +
           `Akun: ${result.accountCount} · Batch: ${result.batchCount}\n` +
           `Post ID: \`${postIdLine}\`\n\n` +
           `Status live akan muncul setelah waktu jadwal. Cek dashboard ${pubLabel} jika perlu.`
       );
+      updateSession(chatId, { step: 'idle', publishingSince: undefined });
       return;
     }
 
@@ -2601,17 +2780,7 @@ async function runPublish(ctx, scheduledAt) {
         : '') +
       `\n\n⏳ Mengecek status publish (${formatPollWaitHint(result.accountCount)})…`;
 
-    const statusMsg = await ctx.reply(baseStatusText);
-
-    // Capture sebelum handler Telegraf timeout — ctx.telegram tetap valid
-    // bahkan setelah handler selesai, ctx.reply tidak.
-    const chatId = ctx.chat.id;
-    const telegram = ctx.telegram;
-    const bgCtx = {
-      chat: { id: chatId },
-      reply: (text, opts) => telegram.sendMessage(chatId, text, opts),
-      telegram,
-    };
+    const statusMsg = await telegram.sendMessage(chatId, baseStatusText);
 
     const escU = (s) => String(s || '').replace(/_/g, '\\_');
     const fmtAccList = (accs, limit = 10) => {
@@ -2622,8 +2791,8 @@ async function runPublish(ctx, scheduledAt) {
       return '\n' + shown.map((a) => `  ${getNetworkShortLabel(a.network) || a.network} ${escU(a.username)}`).join('\n') + extra;
     };
 
-    // Detach — handler Telegraf selesai di sini, polling jalan di background
-    void (async () => {
+    // Polling jalan di background (sudah detach di atas)
+    {
       let lastEditMs = 0;
       let lastSheetRefreshMs = 0;
       const SHEET_REFRESH_INTERVAL_MS = 30_000;
@@ -2685,7 +2854,7 @@ async function runPublish(ctx, scheduledAt) {
         const allAccs = (posts || []).flatMap((p) => p?.socialAccounts ?? []);
         const pubAccs = allAccs.filter((a) => a.status === 'published');
         const failAccs = allAccs.filter((a) => a.status === 'failed');
-        const pendAccs = allAccs.filter((a) => a.status === 'pending');
+        const pendAccs = allAccs.filter((a) => ['pending','unknown'].includes(a.status));
         const postPollLines = [
           `📤 Request diterima ${publisherLabel}`,
           `Target: ${targetInfo}`,
@@ -2759,21 +2928,19 @@ async function runPublish(ctx, scheduledAt) {
 
       if (summary.failed > 0) await offerAutoRetryIfAny(bgCtx, { summary, postIds: result.postIds });
       const hasRequestedCounts = Object.keys(snapshot.requestedCounts || {}).length > 0;
-      // PostForme: tidak offer replacement/fillup — status dari API tidak reliable
-      // (post dihapus setelah diproses, jadi 0 live bukan berarti gagal)
       const isPostForme = getActivePublisher() === 'postforme';
       if (!isPostForme) {
         if (!hasRequestedCounts) {
           // Tidak dari /random — pakai flow replacement biasa
           await offerReplacementAccountsIfAny(bgCtx, { summary, snapshot, result });
         }
-        // Dari /random — fillup hanya kalau sudah tidak ada pending; kalau masih ada,
-        // schedulePublishStatusFollowUp akan memanggil offerFillupIfShortfall setelah settle.
-        if (hasRequestedCounts && summary.pending === 0) {
-          await offerFillupIfShortfall(bgCtx, { summary, snapshot }).catch((err) =>
-            log.warn({ err: err.message }, '[postfillup] offerFillupIfShortfall error')
-          );
-        }
+      }
+      // Fillup aktif untuk semua publisher — hanya kalau ada yang confirmed failed dan sudah settle.
+      // PostForme aman: saat ini sudah settled (waitForPostsSettled), jadi failed = benar-benar gagal.
+      if (hasRequestedCounts && summary.pending === 0 && summary.failed > 0) {
+        await offerFillupIfShortfall(bgCtx, { summary, snapshot }).catch((err) =>
+          log.warn({ err: err.message }, '[postfillup] offerFillupIfShortfall error')
+        );
       }
 
       updateSession(chatId, { step: 'idle', publishingSince: undefined });
@@ -2797,14 +2964,14 @@ async function runPublish(ctx, scheduledAt) {
               const allAccs = valid.flatMap((p) => p?.socialAccounts ?? []);
               const pubAccs = allAccs.filter((a) => a.status === 'published');
               const failAccs = allAccs.filter((a) => a.status === 'failed');
-              const pendAccs = allAccs.filter((a) => a.status === 'pending');
+              const pendAccs = allAccs.filter((a) => ['pending','unknown'].includes(a.status));
 
               // Guard: jangan declare done kalau API return data parsial.
               // Jika jumlah akun yang dikembalikan API < 85% dari yang diexpect,
               // berarti sebagian post ID gagal difetch — lanjutkan monitoring.
               const totalExpected = (snapshot.selectedAccountIds || []).length;
               const isMissingData =
-                totalExpected > 0 && allAccs.length < Math.floor(totalExpected * 0.85);
+                totalExpected > 0 && allAccs.length < Math.floor(totalExpected);
 
               if (s.pending === 0 && isMissingData) {
                 doPeriodicCheck(attempt + 1);
@@ -2826,8 +2993,8 @@ async function runPublish(ctx, scheduledAt) {
                   lines.push(`_Cek link: \`/links ${result.postIds[0]}\`_`);
                 }
                 await telegram.sendMessage(chatId, lines.join('\n'), { parse_mode: 'Markdown' });
-                // Tawarkan fill-up setelah semua akun settle
-                if (hasRequestedCounts && !isPostForme) {
+                // Tawarkan fill-up setelah semua akun settle (semua publisher, hanya kalau ada yang gagal)
+                if (hasRequestedCounts && s.failed > 0) {
                   await offerFillupIfShortfall(bgCtx, { summary: s, snapshot }).catch((err) =>
                     log.warn({ err: err.message }, '[postfillup:periodic] offerFillupIfShortfall error')
                   );
@@ -2880,12 +3047,58 @@ async function runPublish(ctx, scheduledAt) {
             if (sheetResult.recorded > 0) {
               const rows = sheetResult.rowCount ?? sheetResult.recorded;
               const instr = sheetResult.instructionCount ?? 1;
+              const initialPending = sheetResult.summary?.pending ?? 0;
               await telegram.sendMessage(
                 chatId,
                 `📊 Sheets tersimpan: *${rows} baris* · *${instr} instruksi*\n` +
                   `Tab: ${sheetResult.tabName} · ${sheetResult.summary.statusSummary}\n` +
-                  `${sheetResult.spreadsheetUrl}`
+                  `${sheetResult.spreadsheetUrl}` +
+                  (initialPending > 0 ? `\n\n⏳ *${initialPending} akun masih pending* — akan diupdate otomatis (notif menyusul).` : '')
               );
+
+              // Jika ada pending, cek ulang setiap beberapa menit dan kirim notif saat semua selesai
+              if (initialPending > 0) {
+                const tabName = sheetResult.tabName;
+                const postIds = result.postIds;
+                let sheetSettledNotified = false;
+                const CHECK_DELAYS = [6, 12, 20, 35].map((m) => m * 60_000);
+                const checkSheetSettled = (attempt) => {
+                  if (sheetSettledNotified || attempt >= CHECK_DELAYS.length) return;
+                  setTimeout(async () => {
+                    if (sheetSettledNotified) return;
+                    try {
+                      const { refreshPublishResultsInSheet: refreshSheet } = await import('./sheets.js');
+                      const refreshed = await refreshSheet({
+                        postIds,
+                        expectedAccountIds: snapshot.selectedAccountIds,
+                        baseCaption: snapshot.caption,
+                        timestamp: publishTimestamp,
+                        folderName: snapshot.folderName,
+                        targetLabel: snapshot.targetLabel,
+                        publisher: getActivePublisher(),
+                      });
+                      const stillPending = refreshed.summary?.pending ?? 0;
+                      const live = refreshed.summary?.published ?? 0;
+                      const failed = refreshed.summary?.failed ?? 0;
+                      if (stillPending === 0) {
+                        sheetSettledNotified = true;
+                        const msg = failed > 0
+                          ? `📊 Sheet *${tabName}* selesai — ✅ *${live}* live · ❌ *${failed}* gagal`
+                          : `📊 Sheet *${tabName}* selesai — semua *${live} akun* live ✅`;
+                        await telegram.sendMessage(chatId, msg, { parse_mode: 'Markdown' }).catch(() => {});
+                      } else {
+                        checkSheetSettled(attempt + 1);
+                      }
+                    } catch { checkSheetSettled(attempt + 1); }
+                  }, CHECK_DELAYS[attempt]);
+                };
+                checkSheetSettled(0);
+              }
+
+              if (journalJob) {
+                setTimeout(() => repairVerifiedLinks(sheetResult.tabName)
+                  .catch(err => log.warn({err:err.message}, '[Bot] Perbaikan tautan tertunda')), 180_000);
+              }
             } else {
               // recorded=0: data tidak tertulis — fallback sync otomatis
               log.warn({ postIds: result.postIds }, '[Sheets] recorded=0 setelah publish — fallback syncToday');
@@ -2909,11 +3122,7 @@ async function runPublish(ctx, scheduledAt) {
           }
         })();
       }
-    })().catch((err) => {
-      log.error({ err: err?.message, stack: err?.stack }, `[Bot] background publish: ${err?.message || err}`);
-      telegram.sendMessage(chatId, `❌ Publish error: ${err.message}`).catch(() => {});
-      updateSession(chatId, { step: 'idle', publishingSince: undefined });
-    });
+    }
   } catch (err) {
     log.error({ err: err?.message, stack: err?.stack }, `[Bot] publish error: ${err?.message || err}`);
     const detail = err.response?.data;
@@ -2926,14 +3135,17 @@ async function runPublish(ctx, scheduledAt) {
         extra = typeof raw === 'string' ? raw : raw ? JSON.stringify(raw).slice(0, 200) : '';
       }
     }
-    await ctx.reply(
+    await telegram.sendMessage(
+      chatId,
       `❌ Publish gagal: ${err.message}${extra ? `\n${extra}` : ''}`
-    );
-    // Pastikan lock dilepas jika publish gagal, supaya user bisa coba ulang.
-    updateSession(ctx.chat.id, {
-      step: 'idle',
-      publishingSince: undefined,
-    });
+    ).catch(() => {});
+    updateSession(chatId, { step: 'idle', publishingSince: undefined });
+  } finally { if (journalJob) activeJournalJobs.delete(journalJob.id); } })();
+  } catch (err) {
+    // Error sinkron (validasi) — ctx masih valid di sini
+    log.error({ err: err?.message }, `[Bot] publish sync error: ${err?.message || err}`);
+    await ctx.reply(`❌ ${err.message}`).catch(() => {});
+    updateSession(ctx.chat.id, { step: 'idle', publishingSince: undefined });
   }
 }
 
@@ -3036,14 +3248,52 @@ async function offerFillupIfShortfall(ctx, { summary, snapshot }) {
   const requested = snapshot.requestedCounts || {};
   if (!Object.keys(requested).length) return;
 
+  // Hitung akun yang sudah berhasil di batch ini (per network)
   const publishedByNet = {};
-  const publishedIdsByNet = {};
+  // Semua akun yang ada di batch ini (sukses maupun gagal) — tidak dipakai lagi di fill-up
+  const batchAccountIdSet = new Set();
   for (const acc of summary.sheetAccounts || []) {
-    if ((acc.status || '').toLowerCase() !== 'published') continue;
     const net = (acc.network || '').toLowerCase();
-    publishedByNet[net] = (publishedByNet[net] || 0) + 1;
-    if (!publishedIdsByNet[net]) publishedIdsByNet[net] = [];
-    if (acc.accountId) publishedIdsByNet[net].push(acc.accountId);
+    if ((acc.status || '').toLowerCase() === 'published') {
+      publishedByNet[net] = (publishedByNet[net] || 0) + 1;
+    }
+    if (acc.accountId) batchAccountIdSet.add(acc.accountId);
+  }
+
+  // Ambil master list + sheet hari ini secara paralel
+  const [allMasterAccounts, todaySheetAccounts] = await Promise.all([
+    getCachedAccounts().catch(() => []),
+    readPublishedLinksFromDailyTab(getDailyTabName(), { includeNoUrl: true }).catch(() => []),
+  ]);
+
+  // Hitung berapa kali setiap akun (network:username) sudah muncul di sheet hari ini.
+  // Dipakai untuk menentukan tier fill-up:
+  //   0× → Tier 1 (segar, belum posting hari ini)
+  //   1× → Tier 2 (force 2×, sudah posting sekali hari ini)
+  //   2+× → dilewati (sudah maksimum 2× untuk broadcast ini)
+  const todayCountByKey = new Map();
+  for (const a of todaySheetAccounts) {
+    const key = `${(a.network || '').toLowerCase()}:${(a.username || '').toLowerCase()}`;
+    todayCountByKey.set(key, (todayCountByKey.get(key) || 0) + 1);
+  }
+
+  const freshIdsByNet = {};  // Tier 1: belum posting hari ini
+  const onceIdsByNet = {};   // Tier 2: sudah posting 1× hari ini (boleh 1× lagi)
+
+  for (const acc of allMasterAccounts) {
+    const net = (acc.network || '').toLowerCase();
+    if (!(net in requested)) continue;
+    if (batchAccountIdSet.has(acc.id)) continue; // sudah ada di batch ini, skip
+    const key = `${net}:${(acc.username || '').toLowerCase()}`;
+    const count = todayCountByKey.get(key) || 0;
+    if (count === 0) {
+      if (!freshIdsByNet[net]) freshIdsByNet[net] = [];
+      freshIdsByNet[net].push(acc.id);
+    } else if (count === 1) {
+      if (!onceIdsByNet[net]) onceIdsByNet[net] = [];
+      onceIdsByNet[net].push(acc.id);
+    }
+    // count >= 2: sudah 2× untuk broadcast ini, tidak dipakai
   }
 
   const items = [];
@@ -3051,9 +3301,32 @@ async function offerFillupIfShortfall(ctx, { summary, snapshot }) {
     const postedCount = publishedByNet[net] || 0;
     const shortfall = reqCount - postedCount;
     if (shortfall <= 0) continue;
-    const postedIds = publishedIdsByNet[net] || [];
-    if (!postedIds.length) continue;
-    items.push({ net, reqCount, postedCount, shortfall, postedIds, isTiktok: net === 'tiktok' });
+
+    // Tier 1 dulu, lalu Tier 2 jika masih kurang — keduanya di-shuffle agar distribusi merata
+    const shuffledFresh = (freshIdsByNet[net] || []).sort(() => Math.random() - 0.5);
+    const shuffledOnce  = (onceIdsByNet[net]  || []).sort(() => Math.random() - 0.5);
+
+    // Gabung: Tier 1 pertama, Tier 2 sebagai cadangan, potong sesuai shortfall
+    const candidates = [...shuffledFresh, ...shuffledOnce].slice(0, shortfall);
+
+    if (!candidates.length) {
+      log.warn({ net, shortfall }, '[fillup] tidak ada akun tersedia untuk fill-up (semua sudah 2×)');
+      continue;
+    }
+
+    const freshUsed = Math.min(candidates.length, shuffledFresh.length);
+    const forceUsed = candidates.length - freshUsed;
+
+    items.push({
+      net,
+      reqCount,
+      postedCount,
+      shortfall,
+      postedIds: candidates,
+      freshCount: freshUsed,
+      forceCount: forceUsed,
+      isTiktok: net === 'tiktok',
+    });
   }
 
   if (!items.length) return;
@@ -3075,12 +3348,14 @@ async function offerFillupIfShortfall(ctx, { summary, snapshot }) {
 
   const lines = items.map((item) => {
     const lab = getNetworkShortLabel(item.net);
-    const fillCount = Math.min(item.shortfall, item.postedIds.length);
+    const fillCount = item.postedIds.length;
+    const tierInfo = item.forceCount > 0
+      ? `${item.freshCount} segar + ${item.forceCount} force (2×)`
+      : `${item.freshCount} segar`;
     if (fillCount < item.shortfall) {
-      const rounds = Math.ceil(item.shortfall / fillCount);
-      return `• *${lab}*: ${item.postedCount}/${item.reqCount} live → kurang *${item.shortfall}* (~${rounds} ronde × maks ${fillCount} akun)`;
+      return `• *${lab}*: ${item.postedCount}/${item.reqCount} live → kurang *${item.shortfall}*, tersedia ${fillCount} (${tierInfo})`;
     }
-    return `• *${lab}*: ${item.postedCount}/${item.reqCount} live → dobel ${fillCount} akun yang sama`;
+    return `• *${lab}*: ${item.postedCount}/${item.reqCount} live → ${fillCount} akun siap (${tierInfo})`;
   });
 
   const totalFill = items.reduce((s, i) => s + Math.min(i.shortfall, i.postedIds.length), 0);
@@ -3315,7 +3590,7 @@ async function startReplacementPublish(ctx, pending, networkFilter) {
     return;
   }
 
-  const accounts = await listSocialAccounts();
+  const accounts = await getCachedAccounts();
   const excludeIds = await getExcludeIdsForRandomPick(ctx.chat.id);
   const { added, summary: fillSummary } = fillShortageFromExcludedPool(
     accounts,
@@ -3447,14 +3722,14 @@ function schedulePublishStatusFollowUp(ctx, input) {
           });
         }
         lastStatusById.set(key, cur);
-        if (cur === 'pending') stillPending += 1;
+        if (cur === 'pending' || cur === 'unknown') stillPending += 1;
       }
 
       if (changed.length) {
         const escUser = (s) =>
           String(s || '').replace(/[_*`[\]]/g, '\\$&');
         const lines = changed.slice(0, 15).map((c) => {
-          const icon = c.status === 'published' ? '✅' : '❌';
+          const icon = c.status === 'published' ? '✅' : c.status === 'unknown' ? '🔎 Belum pasti' : '❌';
           const link =
             c.url && c.status === 'published'
               ? `\n  [lihat post](${c.url})`
@@ -3703,7 +3978,7 @@ async function handleTextMessage(ctx, next) {
       await ctx.reply('Sesi kadaluarsa. Ketik /publish lagi.');
       return;
     }
-    const accounts = await listSocialAccounts();
+    const accounts = await getCachedAccounts();
     const selected = accounts.filter((a) =>
       session.selectedAccountIds.includes(a.id)
     );
@@ -3729,7 +4004,7 @@ async function handleTextMessage(ctx, next) {
       await showTargetPicker(ctx);
       return;
     }
-    const accounts = await listSocialAccounts();
+    const accounts = await getCachedAccounts();
     const selected = accounts.filter((a) =>
       session.selectedAccountIds.includes(a.id)
     );
@@ -3836,6 +4111,14 @@ export function createBot() {
   bot.command('sheet', handleSheetCommand);
   bot.command('publish', handlePublishCommand);
   bot.command('cancel', handleCancelCommand);
+
+  bot.command('jobstatus', async ctx => {
+    const id = ctx.message.text.trim().split(/\s+/)[1];
+    const job = listJobs(journalRoot).find(j => String(j.chatId) === String(ctx.chat.id) && (!id || j.id === id));
+    if (!job) return ctx.reply('Job PostForme tidak ditemukan di chat ini.');
+    const report = recorded(job.dir, 'reported') || await jobReport(job, getPostResultsBatch);
+    await replyTelegramLong(ctx, report.text);
+  });
 
   bot.command('status', async (ctx) => {
     try {
@@ -4087,48 +4370,13 @@ export function createBot() {
     }
   });
 
-  /**
-   * Jika platform_url dari PostForme masih format /video/{id} (tanpa @username),
-   * coba tambahkan handle/username akun agar URL lebih informatif.
-   * @param {string} url
-   * @param {{ handle?: string|null, username?: string }} acct
-   */
-  function normalizeTikTokFeedUrl(url, acct) {
-    if (!url || !url.includes('tiktok.com') || url.includes('/@')) return url;
-    const m = url.match(/\/video\/(\d+)/);
-    if (!m) return url;
-    for (const candidate of [acct.handle, acct.username]) {
-      const h = (candidate ?? '').replace(/^@/, '').trim();
-      if (h && !h.includes(' ')) {
-        return `https://www.tiktok.com/@${h}/video/${m[1]}`;
-      }
-    }
-    return url;
-  }
-
-  /**
-   * Setelah batchResolveTikTokUrls, simpan handle yang berhasil diextract ke cache.
-   * @param {Array<{ id: string, username: string }>} accts - akun PostForme yang di-resolve
-   * @param {Map<string, string>} resolveMap - oldUrl → resolvedUrl
-   * @param {Map<string, string>} usernameToUrl - username lowercase → resolved url
-   */
-  async function cacheTikHandlesFromResolved(accts, resolveMap, usernameToUrl) {
-    for (const acct of accts) {
-      const uname = (acct.username ?? '').replace(/^@/, '').toLowerCase();
-      const resolvedUrl = usernameToUrl.get(uname);
-      if (!resolvedUrl) continue;
-      const m = resolvedUrl.match(/tiktok\.com\/@([^/?#]+)\/video\//i);
-      if (m) await saveTikHandle(acct.id, m[1]);
-    }
-  }
-
   bot.command('kopaslink', async (ctx) => {
     await ctx.reply('⏳ Mengambil link post hari ini…');
     try {
       const tabName = getDailyTabName();
-      // Baca langsung dari sel Sheets — bukan re-fetch ke API — agar tidak
-      // mencampur akun dari hari sebelumnya yang ada di instruksi lama.
-      const accounts = await readPublishedLinksFromDailyTab(tabName);
+      // Baca langsung dari sel Sheets — sertakan akun published tanpa URL agar bisa di-enrich.
+      if (getActivePublisher() === 'postforme') await repairVerifiedLinks(tabName);
+      const accounts = await readPublishedLinksFromDailyTab(tabName, { includeNoUrl: true });
 
       if (!accounts.length) {
         await ctx.reply(
@@ -4136,94 +4384,6 @@ export function createBot() {
           { parse_mode: 'Markdown' }
         );
         return;
-      }
-
-      // PostForme: TikTok link di sheet bisa jadi masih draft ID (bukan video ID final).
-      // Ambil platform_url dari feed PostForme dan override URL di sini (in-memory)
-      // sebelum ditampilkan. Sheet juga diperbarui di background.
-      if (getActivePublisher() === 'postforme') {
-        const liveTik = accounts.filter(
-          (a) => a.network === 'tiktok' && (a.status === 'published' || a.status === 'live'),
-        );
-        if (liveTik.length > 0) {
-          try {
-            const usernameSet = new Set(
-              liveTik.map((a) => (a.username || '').replace(/^@/, '').toLowerCase()),
-            );
-            const allPfAccounts = await listPostformeAccounts().catch(() => []);
-            const tikPfAccounts = allPfAccounts.filter((a) => {
-              const net = (a.network || a.platform || '').toLowerCase();
-              const uname = (a.username ?? '').replace(/^@/, '').toLowerCase();
-              return net === 'tiktok' && usernameSet.has(uname);
-            });
-            if (tikPfAccounts.length) {
-              const feedMap = await getMultiAccountFeed(tikPfAccounts.map((a) => a.id));
-              const feedByUsername = new Map();
-              for (const acct of tikPfAccounts) {
-                const items = feedMap.get(String(acct.id)) ?? [];
-                const username = (acct.username ?? '').replace(/^@/, '').toLowerCase();
-                if (!username) continue;
-                const todayItem = items.find((item) => {
-                  if (!item.platform_url) return false;
-                  const d = item.posted_at
-                    ? new Date(item.posted_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' })
-                    : '';
-                  return d === tabName;
-                });
-                const rawUrl = todayItem?.platform_url ?? items.find((i) => i.platform_url)?.platform_url;
-                const url = rawUrl ? normalizeTikTokFeedUrl(rawUrl, acct) : undefined;
-                if (url) feedByUsername.set(username, url);
-              }
-              // Untuk URL yang masih /video/{id} (display name dengan spasi), coba
-              // resolve via TikTok redirect untuk dapat @username asli.
-              // Cek cache dulu — akun yang sudah pernah di-resolve tidak perlu HTTP lagi.
-              const shortEntries = [...feedByUsername.entries()]
-                .filter(([, u]) => /tiktok\.com\/video\/\d+/i.test(u) && !u.includes('/@'));
-              if (shortEntries.length > 0) {
-                const allHandles = await getAllTikHandles().catch(() => ({}));
-                const needHttp = [];
-                for (const [uname, oldUrl] of shortEntries) {
-                  const acct = tikPfAccounts.find(
-                    (a) => (a.username ?? '').replace(/^@/, '').toLowerCase() === uname,
-                  );
-                  const cachedHandle = acct ? allHandles[String(acct.id)] : null;
-                  if (cachedHandle) {
-                    const videoId = oldUrl.match(/\/video\/(\d+)/)?.[1];
-                    if (videoId) {
-                      feedByUsername.set(uname, `https://www.tiktok.com/@${cachedHandle}/video/${videoId}`);
-                      continue;
-                    }
-                  }
-                  needHttp.push([uname, oldUrl]);
-                }
-                if (needHttp.length > 0) {
-                  const resolveMap = await batchResolveTikTokUrls(needHttp.map(([, u]) => u));
-                  for (const [uname, oldUrl] of needHttp) {
-                    const fixed = resolveMap.get(oldUrl);
-                    if (fixed && fixed !== oldUrl) feedByUsername.set(uname, fixed);
-                  }
-                  // Simpan handle yang berhasil di-resolve ke cache untuk run berikutnya
-                  const usernameToUrl = new Map([...feedByUsername.entries()]);
-                  cacheTikHandlesFromResolved(tikPfAccounts, resolveMap, usernameToUrl).catch(() => {});
-                }
-              }
-              // Override URL TikTok di accounts array (in-memory, untuk tampilan)
-              for (const a of liveTik) {
-                const uname = (a.username || '').replace(/^@/, '').toLowerCase();
-                const newUrl = feedByUsername.get(uname);
-                if (newUrl && newUrl !== a.url) a.url = newUrl;
-              }
-              // Update sheet di background agar sinkron
-              if (feedByUsername.size > 0) {
-                fixTikTokLinksInSheet(feedByUsername, tabName).catch((e) =>
-                  log.warn({ err: e.message }, '[kopaslink] update sheet TikTok gagal'),
-                );
-              }
-            }
-          } catch (fixErr) {
-            log.warn({ err: fixErr.message }, '[kopaslink] auto-fix TikTok gagal, pakai URL lama');
-          }
-        }
       }
 
       const pendingAccounts = accounts.filter((a) => a.status === 'pending');
@@ -4235,25 +4395,30 @@ export function createBot() {
         );
       }
 
-      const result = formatCopyPasteLinksText(accounts);
+      // Untuk Telegram: URL di-mask (@username) agar username akun tidak terekspos
+      // Untuk Sheet: URL asli (tidak di-mask) agar link bisa dibuka
+      const result = formatCopyPasteLinksText(accounts, { maskUsernames: true });
       if (!result) {
         await ctx.reply('Belum ada link live hari ini. Coba lagi setelah publish selesai.');
         return;
       }
 
-      const { text, liveCount } = result;
-      const header = `🔗 ${liveCount} link live — ${tabName}\n\n`;
+      const { text, liveCount, duplicateUrlCount } = result;
+      const dupWarn = duplicateUrlCount
+        ? `\n⚠️ ${duplicateUrlCount} URL duplikat disembunyikan — jalankan /fixlinks untuk perbaiki`
+        : '';
+      const header = `🔗 ${liveCount} link live — ${tabName}${dupWarn}\n\n`;
 
       if (header.length + text.length <= 3800) {
         await ctx.reply(header + text, {
           disable_web_page_preview: true,
         });
       } else {
-        // Terlalu panjang → tulis ke Sheets kolom paling kanan
-        const lines = text.split('\n');
-        const sheetsUrl = await writeLinksToRightmostColumn(tabName, lines);
+        // Terlalu panjang → tulis ke Sheets kolom paling kanan (masked @username)
+        const sheetLines = text.split('\n');
+        const sheetsUrl = await writeLinksToRightmostColumn(tabName, sheetLines);
         await ctx.reply(
-          `📊 ${liveCount} link tersimpan di Sheets (kolom paling kanan tab ${tabName}):\n${sheetsUrl}`,
+          `📊 ${liveCount} link tersimpan di Sheets (kolom paling kanan tab ${tabName})${dupWarn}:\n${sheetsUrl}`,
           { disable_web_page_preview: true }
         );
       }
@@ -4270,7 +4435,7 @@ export function createBot() {
     const pubName = pub === 'postforme' ? 'PostForme' : 'Woopsocial';
     // PostForme: API adalah sumber kebenaran; arsip bisa mengandung post ID dari hari lain
     const extraPostIds = pub === 'postforme' ? [] : getTodayArchivedPostIds(ctx.chat.id);
-    const data = await collectTodayPublishLinks({ extraPostIds });
+    const data = await collectTodayPublishLinks({ extraPostIds, _forceIndividual: true });
 
     if (!data.postIds.length) {
       throw new Error(
@@ -5151,20 +5316,50 @@ export function createBot() {
     const retentionDays = customDays > 0 ? customDays : (env.sheetTabRetentionDays || 30);
 
     await ctx.reply(
-      `🧹 ${dryRun ? 'Preview' : 'Menghapus'} tab Sheets lebih lama dari ${retentionDays} hari…`,
+      `🧹 ${dryRun ? 'Preview' : 'Menjalankan'} cleanup…`,
       { parse_mode: 'Markdown' }
     );
     try {
-      const result = await deleteOldDailyTabs({ retentionDays, dryRun });
       const lines = [];
-      if (result.deleted.length) {
-        lines.push(`${dryRun ? '🗑 Akan dihapus' : '✅ Dihapus'} (${result.deleted.length}):\n${result.deleted.map((t) => `• ${t}`).join('\n')}`);
+
+      // 1. Hapus tab Sheets lama
+      const sheetResult = await deleteOldDailyTabs({ retentionDays, dryRun });
+      if (sheetResult.deleted.length) {
+        lines.push(`📋 Tab Sheets ${dryRun ? 'akan dihapus' : 'dihapus'} (${sheetResult.deleted.length}):\n${sheetResult.deleted.map((t) => `• ${t}`).join('\n')}`);
       } else {
-        lines.push(`✅ Tidak ada tab yang perlu dihapus (retensi ${retentionDays} hari).`);
+        lines.push(`📋 Tab Sheets: tidak ada yang perlu dihapus (retensi ${retentionDays} hari)`);
       }
-      if (result.kept.length) {
-        lines.push(`📅 Disimpan: ${result.kept.length} tab`);
+      if (sheetResult.kept.length) {
+        lines.push(`   Disimpan: ${sheetResult.kept.length} tab`);
       }
+
+      // 2. Hapus orphaned temp dirs dari crash video conversion
+      const { tmpdir } = await import('os');
+      const fsp = await import('fs/promises');
+      const { default: pathMod } = await import('path');
+      const tmpRoot = tmpdir();
+      const tmpEntries = await fsp.readdir(tmpRoot).catch(() => []);
+      const smmTmpDirs = tmpEntries.filter((e) => /^smm-(reel|carousel)-/.test(e));
+      let tmpDeleted = 0;
+      let tmpSkipped = 0;
+      for (const name of smmTmpDirs) {
+        const fullPath = pathMod.join(tmpRoot, name);
+        try {
+          const stat = await fsp.stat(fullPath).catch(() => null);
+          if (!stat?.isDirectory()) continue;
+          // Hanya hapus yang lebih dari 1 jam (bukan yang sedang dipakai)
+          const ageMs = Date.now() - stat.mtimeMs;
+          if (ageMs < 60 * 60 * 1000) { tmpSkipped++; continue; }
+          if (!dryRun) await fsp.rm(fullPath, { recursive: true, force: true });
+          tmpDeleted++;
+        } catch { /* skip */ }
+      }
+      if (tmpDeleted > 0 || smmTmpDirs.length > 0) {
+        lines.push(`🗂 Temp video dirs ${dryRun ? 'akan dihapus' : 'dihapus'}: ${tmpDeleted}${tmpSkipped ? ` (${tmpSkipped} masih aktif, dilewati)` : ''}`);
+      } else {
+        lines.push(`🗂 Temp video dirs: bersih`);
+      }
+
       await ctx.reply(lines.join('\n\n'));
     } catch (err) {
       await ctx.reply(`❌ Cleanup gagal: ${err.message}`);
@@ -5545,7 +5740,7 @@ export function createBot() {
 
       await ctx.reply('⏳ Memeriksa kesehatan akun…');
 
-      const accounts = await listSocialAccounts();
+      const accounts = await getCachedAccounts();
       const filtered = netFilter
         ? accounts.filter((a) => (a.network || '').toLowerCase() === netFilter)
         : accounts;
@@ -5561,8 +5756,39 @@ export function createBot() {
     }
   });
 
+  bot.action('target:favorites', async (ctx) => {
+    await ack(ctx);
+    updateSession(ctx.chat.id, { favoriteTargets: getRuntime(favoriteKey(ctx)) || [] });
+    await showFavorites(ctx);
+  });
+
+  bot.action(/^fav:(edit|pick):(\d+)(?::(.+))?$/, async (ctx) => {
+    await ack(ctx);
+    const [, mode, page, id] = ctx.match;
+    const editing = mode === 'edit';
+    if (id) {
+      const key = favoriteKey(ctx);
+      const favorites = getRuntime(key) || [];
+      const targets = new Set(editing ? favorites : getSession(ctx.chat.id).favoriteTargets || []);
+      if (targets.has(id)) targets.delete(id);
+      else if (editing || favorites.includes(id)) targets.add(id);
+      if (editing) setRuntime(key, [...targets]);
+      else updateSession(ctx.chat.id, { favoriteTargets: [...targets] });
+    }
+    await showFavorites(ctx, editing, Number(page));
+  });
+
+  bot.action('fav:done', async (ctx) => {
+    const favorites = new Set(getRuntime(favoriteKey(ctx)) || []);
+    const selected = new Set(getSession(ctx.chat.id).favoriteTargets || []);
+    const ids = (await getCachedAccounts()).map((a) => a.id)
+      .filter((id) => favorites.has(id) && selected.has(id));
+    if (!ids.length) return ack(ctx, 'Pilih minimal satu akun jagoan.');
+    await finalizeTargetSelection(ctx, ids, `Akun Jagoan (${ids.length})`);
+  });
+
   bot.action('target:all', async (ctx) => {
-    const accounts = await listSocialAccounts();
+    const accounts = await getCachedAccounts();
     await finalizeTargetSelection(
       ctx,
       accounts.map((a) => a.id),
@@ -5583,7 +5809,7 @@ export function createBot() {
 
   bot.action(/^netall:(.+)$/, async (ctx) => {
     const net = ctx.match[1].toLowerCase();
-    const accounts = await listSocialAccounts();
+    const accounts = await getCachedAccounts();
     const filtered = accounts.filter(
       (a) => (a.network || '').toLowerCase() === net
     );
@@ -5674,7 +5900,7 @@ export function createBot() {
     }
     await ack(ctx);
 
-    const accounts = await listSocialAccounts();
+    const accounts = await getCachedAccounts();
     const picked = accounts.filter((a) => ids.includes(a.id));
     const names = picked
       .map((a) => `@${(a.username || a.id).replace(/^@/, '')}`)
@@ -5712,7 +5938,7 @@ export function createBot() {
       return;
     }
 
-    const accounts = await listSocialAccounts();
+    const accounts = await getCachedAccounts();
     const excludeIds = await getExcludeIdsForRandomPick(ctx.chat.id);
     const { added, summary } = fillShortageFromExcludedPool(
       accounts,
@@ -6038,7 +6264,7 @@ export function createBot() {
       return;
     }
 
-    const accounts = await listSocialAccounts();
+    const accounts = await getCachedAccounts();
     const selected = accounts.filter((a) =>
       session.selectedAccountIds.includes(a.id)
     );
@@ -6131,7 +6357,7 @@ export function createBot() {
   bot.command('listlinkprofilakun', async (ctx) => {
     try {
       const sentMsg = await ctx.reply('⏳ Mengambil daftar akun…');
-      const accounts = await listSocialAccounts();
+      const accounts = await getCachedAccounts();
 
       // TikTok: ekstrak handle asli dari URL post di sheet hari ini
       // (display name PostForme ≠ handle TikTok, misal "Arum Sekar" → "@arum.semarang")
@@ -6475,7 +6701,7 @@ export function createBot() {
 
       await ctx.reply('⏳ Mensimulasikan pemilihan akun…');
 
-      const accounts = await listSocialAccounts();
+      const accounts = await getCachedAccounts();
       const exclude = await getExcludeIdsForRandomPick(ctx.chat.id);
       const result = pickRandomAccounts(accounts, parsed.counts, {
         excludeAccountIds: exclude,
@@ -6833,144 +7059,11 @@ export function createBot() {
         return;
       }
 
-      // Mode per-platform: /fixlinks instagram (atau /fixlinks tiktok dll)
-      const platformFilter = rawArgs.toLowerCase() || null;
-
-      const msg = await ctx.reply('⏳ Mengambil daftar akun dari PostForme…');
-
-      let allAccounts = await getCachedAccounts().catch(() => []);
-      if (!allAccounts.length) {
-        try {
-          allAccounts = await listSocialAccounts();
-        } catch (fetchErr) {
-          const errMsg = fetchErr?.message || String(fetchErr);
-          const isRateLimit = /429|rate.?limit|rate_limit/i.test(errMsg);
-          await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-            isRateLimit
-              ? '⚠️ PostForme API rate limit — tunggu 1 menit lalu coba lagi.'
-              : `⚠️ Gagal ambil akun dari PostForme: ${errMsg}`);
-          return;
-        }
-      }
-      if (!allAccounts.length) {
-        await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-          '⚠️ Tidak ada akun yang terhubung di PostForme.');
-        return;
-      }
-
-      // Kelompokkan per network
-      const byNet = {};
-      for (const a of allAccounts) {
-        const net = (a.network || a.platform || '').toLowerCase();
-        if (!net) continue;
-        if (!byNet[net]) byNet[net] = [];
-        byNet[net].push(a);
-      }
-      const networks = Object.keys(byNet);
-      const netSummary = networks.map((n) => `${n}(${byNet[n].length})`).join(', ');
-
-      await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-        `⏳ Mengambil feed ${allAccounts.length} akun [${netSummary}]…`);
-
-      // Fetch feed per akun (throttled)
-      const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
-      /** @type {Map<string, Map<string, string>>} network → Map<username_lower, url> */
-      const feedByPlatformUsername = new Map();
-      const tikTokAccounts = byNet['tiktok'] || [];
-      const tikFeedByUsername = new Map(); // untuk resolve TikTok redirect
-
-      let fetched = 0;
-      const PROGRESS_INTERVAL = 30;
-
-      for (const net of networks) {
-        if (platformFilter && net !== platformFilter) continue;
-        const accts = byNet[net];
-        for (const acct of accts) {
-          fetched++;
-          if (fetched % PROGRESS_INTERVAL === 0) {
-            await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-              `⏳ Mengambil feed… ${fetched}/${allAccounts.length} akun`).catch(() => {});
-          }
-          await new Promise((r) => setTimeout(r, 400));
-          const items = await getAccountFeed(acct.id).catch(() => []);
-          const username = (acct.username ?? '').replace(/^@/, '').toLowerCase();
-          if (!username) continue;
-
-          const todayItem = items.find((item) => {
-            if (!item.platform_url) return false;
-            const d = item.posted_at
-              ? new Date(item.posted_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' })
-              : '';
-            return d === today;
-          });
-          const rawUrl = todayItem?.platform_url ?? items.find((i) => i.platform_url)?.platform_url;
-          if (!rawUrl) continue;
-
-          let url;
-          if (net === 'tiktok') {
-            url = normalizeTikTokFeedUrl(rawUrl, acct);
-            if (url) tikFeedByUsername.set(username, url);
-          } else {
-            url = rawUrl;
-          }
-
-          if (url) {
-            if (!feedByPlatformUsername.has(net)) feedByPlatformUsername.set(net, new Map());
-            feedByPlatformUsername.get(net).set(username, url);
-          }
-        }
-      }
-
-      // Resolve TikTok URL yang masih /video/{id} (tanpa @username)
-      const shortEntries = [...tikFeedByUsername.entries()]
-        .filter(([, u]) => /tiktok\.com\/video\/\d+/i.test(u) && !u.includes('/@'));
-      if (shortEntries.length > 0) {
-        await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-          `⏳ Resolve ${shortEntries.length} link TikTok tanpa @username…`);
-        const resolveMap = await batchResolveTikTokUrls(shortEntries.map(([, u]) => u));
-        const tikMap = feedByPlatformUsername.get('tiktok') || new Map();
-        for (const [uname, oldUrl] of shortEntries) {
-          const fixed = resolveMap.get(oldUrl);
-          if (fixed && fixed !== oldUrl) {
-            tikMap.set(uname, fixed);
-            tikFeedByUsername.set(uname, fixed);
-          }
-        }
-        feedByPlatformUsername.set('tiktok', tikMap);
-        cacheTikHandlesFromResolved(tikTokAccounts, resolveMap, tikFeedByUsername).catch(() => {});
-      }
-
-      const totalWithFeed = [...feedByPlatformUsername.values()].reduce((s, m) => s + m.size, 0);
-      if (!totalWithFeed) {
-        await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-          '⚠️ Tidak ada feed ditemukan hari ini dari PostForme.');
-        return;
-      }
-
-      const feedSummary = [...feedByPlatformUsername.entries()]
-        .map(([n, m]) => `${n}(${m.size})`).join(', ');
-      await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-        `⏳ Mengupdate sheet… (${totalWithFeed} akun punya feed: ${feedSummary})`);
-
-      const { updated, notFound, alreadyCorrect, byPlatform } = await fixLinksInSheet(feedByPlatformUsername);
-
-      const NET_LABELS = { facebook: 'FB', instagram: 'IG', threads: 'TH', tiktok: 'TK', youtube: 'YT', x: 'X', linkedin: 'LI', pinterest: 'PIN', bluesky: 'BSK' };
-      const lines = ['✅ *Fix Link Selesai*', ''];
-      if (updated) {
-        const detail = Object.entries(byPlatform).map(([n, c]) => `${NET_LABELS[n] || n}:${c}`).join(' ');
-        lines.push(`🔄 Diperbarui: *${updated}* sel${detail ? ` (${detail})` : ''}`);
-      }
-      if (alreadyCorrect) lines.push(`✓ Sudah benar: ${alreadyCorrect} sel`);
-      if (notFound.length) {
-        lines.push(`⚠️ Tidak ada feed: ${notFound.length} akun`);
-        if (notFound.length <= 8) lines.push(`  ${notFound.map((u) => '@' + u.replace(/_/g, '\\_')).join(', ')}`);
-      }
-      if (!updated && !alreadyCorrect) {
-        lines.push('_(Tidak ada baris di sheet hari ini yang cocok dengan feed)_');
-      }
-
-      await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-        lines.join('\n'), { parse_mode: 'Markdown' });
+      // Mode per-platform: /fixlinks instagram (atau /fixlinks tiktok, twitter, x dll)
+      const { networks } = parseNetworkFilter(rawArgs);
+      if (rawArgs && !networks.length) return ctx.reply('Platform tidak dikenal.');
+      const updated = await repairVerifiedLinks(getDailyTabName(), networks);
+      await ctx.reply(updated + ' tautan terverifikasi diperbarui.');
     } catch (err) {
       log.error({ err: err?.message }, `[Bot] /fixlinks: ${err?.message}`);
       await ctx.reply(`❌ ${err.message}`).catch(() => {});
@@ -6981,120 +7074,22 @@ export function createBot() {
   bot.command('rebuildsheet', async (ctx) => {
     try {
       const contexts = getPublishContextsForToday();
-      let allExpectedIds = new Set();
-      const allPostIds = [];
-
-      for (const [postId, ctxData] of contexts) {
-        allPostIds.push(postId);
-        for (const id of (ctxData.expectedAccountIds || [])) allExpectedIds.add(id);
+      const known = listJobs(journalRoot).filter(j => String(j.chatId) === String(ctx.chat.id) &&
+        getDailyTabName(j.createdAt) === getDailyTabName());
+      const ids = new Set([...contexts].filter(([, context]) => context.timestamp &&
+        getDailyTabName(context.timestamp) === getDailyTabName()).map(([postId]) => postId));
+      for (const job of known) {
+        for (const batch of jobBatches(job.dir) || []) if (batch.outcome?.postId) ids.add(batch.outcome.postId);
       }
-
-      // Mode fallback: contexts hilang (bot di-restart) → pakai semua akun dari PostForme
-      const fallbackMode = !contexts.size || !allExpectedIds.size;
-
-      const msg = await ctx.reply(
-        fallbackMode
-          ? '⏳ Tidak ada context — mode fallback: rebuild dari semua akun PostForme + feed hari ini…'
-          : `⏳ Rebuild sheet…\n${allExpectedIds.size} akun expected | ${allPostIds.length} post\n\nMengambil daftar akun dari PostForme…`
-      );
-
-      // Ambil semua akun dari cache atau API
-      let allAccounts = await getCachedAccounts().catch(() => []);
-      if (!allAccounts.length) {
-        try {
-          allAccounts = await listSocialAccounts();
-        } catch (fetchErr) {
-          await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-            `⚠️ Gagal ambil akun: ${fetchErr?.message || fetchErr}`);
-          return;
-        }
-      }
-      if (!allAccounts.length) {
-        await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-          '⚠️ Tidak ada akun yang terhubung di PostForme.');
-        return;
-      }
-
-      const accountById = new Map(allAccounts.map((a) => [a.id, a]));
-
-      // Mode fallback: gunakan semua akun dari PostForme
-      if (fallbackMode) allExpectedIds = new Set(allAccounts.map((a) => a.id));
-
-      // Build SheetAccount awal: semua status pending
-      const sheetAccounts = [];
-      for (const expectedId of allExpectedIds) {
-        const acct = accountById.get(expectedId);
-        if (!acct) continue;
-        sheetAccounts.push({
-          accountId: acct.id,
-          network: (acct.network || acct.platform || '').toLowerCase(),
-          username: (acct.username || '').replace(/^@/, ''),
-          status: 'pending',
-          url: '',
-          postId: allPostIds[0] || '',
-        });
-      }
-
-      if (!sheetAccounts.length) {
-        await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-          `⚠️ Tidak ada akun yang ditemukan di PostForme.`);
-        return;
-      }
-
-      await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-        `⏳ ${sheetAccounts.length} akun siap. Mengambil feed untuk update link…`);
-
-      // Fetch feed per akun untuk URL posting hari ini
-      const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
-      let fetched = 0;
-      const PROGRESS = 30;
-
-      for (const sa of sheetAccounts) {
-        const acct = accountById.get(sa.accountId);
-        if (!acct) continue;
-        fetched++;
-        if (fetched % PROGRESS === 0) {
-          await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-            `⏳ Mengambil feed… ${fetched}/${sheetAccounts.length} akun`).catch(() => {});
-        }
-        await new Promise((r) => setTimeout(r, 300));
-        const items = await getAccountFeed(acct.id).catch(() => []);
-        const todayItem = items.find((item) => {
-          if (!item.platform_url) return false;
-          const d = item.posted_at
-            ? new Date(item.posted_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' })
-            : '';
-          return d === today;
-        });
-        if (todayItem?.platform_url) {
-          let url = todayItem.platform_url;
-          if (sa.network === 'tiktok') url = normalizeTikTokFeedUrl(url, acct) || url;
-          sa.url = url;
-          sa.status = 'published';
-        }
-      }
-
-      await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-        `⏳ Menulis ${sheetAccounts.length} akun ke sheet…`);
-
-      const timestamp = new Date().toISOString();
+      if (!ids.size) return ctx.reply('Tidak ada post ID terverifikasi untuk membangun ulang laporan hari ini.');
+      const results = await getPostResultsBatch([...ids]);
+      const posts = [...results].filter(([id]) => ids.has(id)).map(([id,socialAccounts]) => ({id,socialAccounts}));
+      if (!posts.length) return ctx.reply('Belum ada hasil provider untuk post ID tersebut.');
+      const accounts = summarizePublishResults(posts).sheetAccounts;
       const result = await rewriteDailyTabFromAccounts({
-        timestamp,
-        postId: allPostIds.join(', '),
-        accounts: sheetAccounts,
+        timestamp: new Date().toISOString(), postId: posts.map(p => p.id).join(', '), accounts,
       });
-
-      const live = sheetAccounts.filter((a) => a.status === 'published').length;
-      const pending = sheetAccounts.filter((a) => a.status === 'pending').length;
-
-      await ctx.telegram.editMessageText(msg.chat.id, msg.message_id, null,
-        `✅ <b>Sheet Direbuild</b>\n\n` +
-        `📊 ${sheetAccounts.length} akun ditulis\n` +
-        `✅ Live: ${live}\n` +
-        `⏳ Pending/Tidak ada feed: ${pending}\n\n` +
-        `🔗 <a href="${result.spreadsheetUrl}">Buka Sheet</a>`,
-        { parse_mode: 'HTML' }
-      );
+      await ctx.reply('Laporan diperbarui dari ' + posts.length + ' post ID. ' + result.spreadsheetUrl);
     } catch (err) {
       log.error({ err: err?.message }, `[Bot] /rebuildsheet: ${err?.message}`);
       await ctx.reply(`❌ ${err.message}`).catch(() => {});
@@ -7319,7 +7314,7 @@ export function createBot() {
       const labelPlatform = platformFilter ? ` [${platformFilter}]` : '';
 
       let allAccounts = await getCachedAccounts().catch(() => []);
-      if (!allAccounts.length) allAccounts = await listSocialAccounts().catch(() => []);
+      if (!allAccounts.length) allAccounts = await getCachedAccounts().catch(() => []);
       if (!allAccounts.length) {
         await ctx.reply('⚠️ Tidak ada akun yang terhubung di PostForme.');
         return;
@@ -7532,7 +7527,7 @@ export function createBot() {
           await ctx.reply('❌ Belum ada akun terpilih. Mulai dari `/publish` dulu.');
           return;
         }
-        const accounts = await listSocialAccounts();
+        const accounts = await getCachedAccounts();
         const selected = accounts.filter((a) => session.selectedAccountIds.includes(a.id));
         const networks = [...new Set(selected.map((a) => (a.network || '').toLowerCase()).filter(Boolean))];
         const captionsByNetwork = buildCaptionsByNetwork(saved.caption, networks);
@@ -7752,6 +7747,15 @@ export function createBot() {
   return bot;
 }
 
+async function runFixLinksSilent() {
+  if (getActivePublisher() !== 'postforme') return;
+  const updated = await repairVerifiedLinks();
+  markAutoFixLinksRan();
+  log.info({updated}, '[Bot] Auto fixlinks selesai');
+  const chatId = getNotifyChat('default');
+  if (updated && chatId) await getBot()?.telegram.sendMessage(chatId, updated + ' tautan terverifikasi diperbarui.');
+}
+
 export async function startBot() {
   const bot = createBot();
   const me = await bot.telegram.getMe();
@@ -7768,6 +7772,7 @@ export async function startBot() {
       { command: 'cancel', description: 'Batalkan sesi aktif' },
       // ── Status & Monitoring ──
       { command: 'refresh', description: 'Sync status → Sheets (semua post hari ini)' },
+      { command: 'jobstatus', description: 'Progres per platform untuk job terakhir atau ID job' },
       { command: 'status', description: 'Cek status Post ID' },
       { command: 'stuck', description: 'Akun pending >2 jam' },
       { command: 'stop', description: 'Lihat/batalkan antrian pending' },
@@ -7808,7 +7813,13 @@ export async function startBot() {
   }
 
   bot.launch({ dropPendingUpdates: true });
+  const recover = () => recoverPublishJobs(bot).catch(err => log.warn({ err: err.message }, '[Bot] Recovery'));
+  void recover();
+  setInterval(recover, 90_000).unref();
   log.info('[Bot] Telegram bot started (long polling)');
+
+  // Auto fixlinks: jalankan otomatis 3 menit setelah semua posting selesai (0 pending)
+  setAutoFixLinksCallback(runFixLinksSilent);
 
   // Auto-cleanup tab lama di background — jalan sekali saat startup, tidak blokir bot
   setTimeout(() => {

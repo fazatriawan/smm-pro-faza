@@ -91,7 +91,7 @@ function groupByNetwork(accounts) {
   return out;
 }
 
-const STATUS_RANK = { published: 3, failed: 2, pending: 1 };
+const STATUS_RANK = { published: 4, unknown: 3, failed: 2, pending: 1 };
 
 /**
  * Gabungkan akun duplikat (satu baris per network+username), ambil status terbaik.
@@ -149,7 +149,7 @@ export function summarizePublishResults(posts, baseCaption = '') {
       else if (status === 'failed') failed += 1;
       else pending += 1;
 
-      let line = `${status === 'published' ? '✅' : status === 'failed' ? '❌' : '⏳'} ${label} @${user}: ${status}`;
+      let line = `${status === 'published' ? '✅' : status === 'failed' ? '❌' : '⏳'} ${label} @${user}: ${status === 'unknown' ? 'belum pasti (retry ditahan)' : status}`;
       if (status === 'published' && acct.platformPostId) {
         const url = buildLivePostUrl(
           net,
@@ -391,6 +391,8 @@ function formatCompactTelegramReport(summary, postIdLine) {
     msg += `• ${label}: ${c.live} live · ${c.pending} pending · ${c.failed} gagal\n`;
   }
 
+  const uncertain = summary.sheetAccounts.filter(a => a.status === 'unknown');
+  if (uncertain.length) msg += '\n🔎 Belum pasti (retry ditahan): ' + uncertain.map(a => '@' + a.username).join(', ') + '\n';
   const live = summary.sheetAccounts.filter((a) => a.status === 'published');
   if (live.length) {
     msg += `\n*Contoh live* (${Math.min(live.length, MAX_LIVE_SAMPLES)} dari ${live.length}):\n`;
@@ -752,7 +754,11 @@ export function formatWebhookNotify(summary, postId) {
  * @param {Array<{ network: string, username?: string, status?: string, platformPostId?: string, url?: string, pageId?: string }>} accounts
  * @returns {{ text: string, lines: string[], liveCount: number } | null} null jika tidak ada link live
  */
-export function formatCopyPasteLinksText(accounts) {
+/**
+ * @param {object[]} accounts
+ * @param {{ maskUsernames?: boolean }} [opts]
+ */
+export function formatCopyPasteLinksText(accounts, { maskUsernames = true } = {}) {
   const live = accounts.filter((a) => {
     const st = (a.status || '').toLowerCase();
     return (st === 'published' || st === 'live') && (a.url || a.platformPostId);
@@ -768,24 +774,42 @@ export function formatCopyPasteLinksText(accounts) {
   }
 
   const lines = [];
+  const seenUrls = new Set();
+  let duplicateUrlCount = 0;
   for (const [net, list] of Object.entries(byNet).sort()) {
     const label = NET_LABELS[net] || net;
-    lines.push(label);
+    const netLines = [];
     for (const a of list) {
       const user = (a.username || '').replace(/^@/, '');
       let url = buildLivePostUrl(net, user, a.platformPostId, a.url, a.pageId);
       if (!url) continue;
-      // Masking username di TikTok dan Threads
-      if (net === 'tiktok') {
-        url = url.replace(/tiktok\.com\/@[^/]+\//i, 'tiktok.com/@username/');
-      } else if (net === 'threads') {
-        url = url.replace(/threads\.(com|net)\/@[^/]+\//i, 'threads.com/@username/');
+      // Masking username hanya untuk tampilan di Telegram (bukan untuk sheet)
+      let displayUrl = url;
+      if (maskUsernames) {
+        if (net === 'tiktok') {
+          if (/tiktok\.com\/@[^/]+\//i.test(url)) {
+            displayUrl = url.replace(/tiktok\.com\/@[^/]+\//i, 'tiktok.com/@username/');
+          } else if (/tiktok\.com\/video\/\d+/i.test(url)) {
+            displayUrl = url.replace(/tiktok\.com\/video\/(\d+)/i, 'tiktok.com/@username/video/$1');
+          }
+        } else if (net === 'threads') {
+          displayUrl = url.replace(/threads\.(com|net)\/@[^/]+\//i, 'threads.com/@username/');
+        }
       }
-      lines.push(url);
+      if (seenUrls.has(url)) {
+        duplicateUrlCount++;
+        continue;
+      }
+      seenUrls.add(url);
+      netLines.push(displayUrl);
     }
-    lines.push('');
+    if (netLines.length) {
+      lines.push(label);
+      netLines.forEach((url, i) => lines.push(`${i + 1}. ${url}`));
+      lines.push('');
+    }
   }
 
   const text = lines.join('\n').trim();
-  return { text, lines: lines.filter((l) => l !== ''), liveCount: live.length };
+  return { text, lines: lines.filter((l) => l !== ''), liveCount: seenUrls.size, duplicateUrlCount };
 }

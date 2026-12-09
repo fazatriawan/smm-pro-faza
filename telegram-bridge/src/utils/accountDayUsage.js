@@ -20,34 +20,23 @@ export function isRateLimitMaybeLiveError(error) {
 export function accountLooksLiveOnPlatform(account) {
   const st = (account.status || '').toLowerCase();
   if (st === 'published') return true;
-  if (account.platformPostId) return true;
+  // platformPostId dihapus dari sinyal live — ID bisa berupa internal PostForme (sp_...)
+  // yang bukan bukti post benar-benar tayang. Hanya URL nyata yang jadi bukti.
   if (LIVE_POST_URL_RE.test(String(account.url || ''))) return true;
+  // Numeric Instagram media IDs are also used to suppress duplicate Outstand submissions.
+  if (account.network === 'instagram' && /^\d{12,}$/.test(String(account.platformPostId || ''))) return true;
   if (st === 'failed' && isRateLimitMaybeLiveError(account.error)) return true;
   return false;
 }
 
 /**
- * Outstand kadang tetap "failed" padahal link live sudah ada — Sheets ikut diperbaiki.
+ * Preserve provider status when rendering Sheets and computing instruction totals.
  * @param {object} account
  */
 export function reconcileSheetAccountStatus(account) {
-  const st = (account.status || '').toLowerCase();
-  const hasLiveProof =
-    account.platformPostId ||
-    LIVE_POST_URL_RE.test(String(account.url || ''));
-
-  if (st === 'published') return account;
-
-  // Pending tanpa link = tetap pending (jangan disamakan dengan gagal)
-  if (st === 'pending' && !hasLiveProof) return account;
-
-  if (!accountLooksLiveOnPlatform(account) && !hasLiveProof) return account;
-
-  return {
-    ...account,
-    status: 'published',
-    error: undefined,
-  };
+  // Keep the reported status. Duplicate prevention may additionally use a URL or
+  // a numeric media ID, but neither changes a provider failure into a success.
+  return account;
 }
 
 /**
@@ -62,9 +51,14 @@ export function reconcileSheetAccounts(accounts) {
  */
 export function shouldExcludeAccountFromNewPublishToday(account) {
   const st = (account.status || '').toLowerCase();
-  if (st === 'published' || st === 'pending') return true;
+  if (['published','pending','unknown'].includes(st)) return true;
   if (accountLooksLiveOnPlatform(account)) return true;
   return false;
+}
+
+export function filterSocialAccountIdsAlreadyLiveToday(selected, history) {
+  const excluded = new Set(history.filter(shouldExcludeAccountFromNewPublishToday).map(a => a.accountId));
+  return selected.filter(id => !excluded.has(id));
 }
 
 export function accountDayKey(account) {
@@ -92,14 +86,19 @@ export function annotateAccountsWithDayAttempts(accounts) {
   /** @type {Map<string, number>} */
   const counts = new Map();
 
+  const riskyCounts = new Map();
   return sorted.map((acc) => {
     const key = accountDayKey(acc);
     const n = (counts.get(key) || 0) + 1;
     counts.set(key, n);
+    const possiblePost = shouldExcludeAccountFromNewPublishToday(acc);
+    const riskyCount = (riskyCounts.get(key) || 0) + Number(possiblePost);
+    riskyCounts.set(key, riskyCount);
     return {
       ...acc,
       attemptToday: n,
       isDuplicate: n > 1,
+      isRiskyDuplicate: possiblePost && riskyCount > 1,
     };
   });
 }
@@ -113,6 +112,7 @@ export function buildDuplicateAccountSummary(accounts) {
   const byKey = new Map();
 
   for (const a of accounts) {
+    if (a.isRiskyDuplicate === false) continue;
     if (!a.isDuplicate && (a.attemptToday || 0) <= 1) continue;
     const key = accountDayKey(a);
     const net = (a.network || '').toLowerCase();

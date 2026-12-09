@@ -38,6 +38,7 @@ export function isValidOutstandPostId(id) {
  */
 export function normalizeOutstandStatus(status) {
   const st = String(status || 'pending').toLowerCase().trim();
+  if (st === 'unknown') return 'unknown';
   if (
     st === 'published' ||
     st === 'success' ||
@@ -98,6 +99,7 @@ export function isPendingStuck(acc, eventIso) {
 /** Label kolom Status di Google Sheets (membedakan pending baru vs stuck) */
 export function sheetStatusLabel(status, acc, eventIso) {
   const st = normalizeOutstandStatus(status);
+  if (st === 'unknown') return '🔎 Belum pasti';
   if (st === 'published') return '✅ Live';
   if (st === 'failed') return '❌ Gagal';
   if (acc && isPendingStuck({ ...acc, status }, eventIso)) {

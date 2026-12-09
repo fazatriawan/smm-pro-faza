@@ -1,3 +1,9 @@
+export function normalizeXUrl(url) {
+  return typeof url === 'string'
+    ? url.replace(/^https?:\/\/(?:(?:www|mobile|m)\.)?twitter\.com(?=[/?#]|$)/i, 'https://x.com')
+    : url;
+}
+
 /**
  * @param {string} s
  */
@@ -207,7 +213,7 @@ export function buildLivePostUrl(
   directUrl,
   pageId
 ) {
-  const fromApi = String(directUrl || '').trim();
+  const fromApi = normalizeXUrl(String(directUrl || '').trim());
   if (isHttpUrl(fromApi)) {
     const net = (network || '').toLowerCase();
     if (net === 'facebook') {
@@ -221,7 +227,7 @@ export function buildLivePostUrl(
       if (!isInstagramProfileOnlyUrl(fromApi)) return fromApi;
     } else if (net === 'tiktok') {
       // Hanya pakai directUrl kalau ada /video/ — profile-only URL tidak berguna
-      if (/\/video\/\d+/i.test(fromApi)) {
+      if (/\/(?:video|photo)\/\d+/i.test(fromApi)) {
         // Jika bagian username mengandung spasi atau %20 (display name, bukan username valid),
         // pakai format tanpa username agar URL bisa dibuka
         const beforeVideo = fromApi.split('/video/')[0];
@@ -238,7 +244,7 @@ export function buildLivePostUrl(
 
   if (!platformPostId) return '';
 
-  const id = String(platformPostId).trim();
+  const id = normalizeXUrl(String(platformPostId).trim());
   if (isHttpUrl(id)) {
     const net = (network || '').toLowerCase();
     if (net === 'facebook' && /facebook\.com/i.test(id)) {
@@ -282,10 +288,11 @@ export function buildLivePostUrl(
       return '';
     }
     case 'tiktok': {
-      // Publisher kadang mengembalikan format internal "v_pub_url~v2-N.{numericId}" atau
-      // "v_pub_file~v2-N.{numericId}" (PostForme). Strip prefix supaya URL jadi
-      // https://tiktok.com/@user/video/{numericId}
-      const tikId = id.replace(/^v_pub_\w+~v\d+-\d+\./i, '');
+      // Keep operation IDs opaque. Other publishers can provide an actual video ID.
+      const tikId = id;
+      // TikTok video ID selalu numerik. ID non-numerik (mis. "sp_..." dari PostForme)
+      // bukan platform post ID yang valid — kembalikan kosong.
+      if (!/^\d+$/.test(tikId)) return '';
       // Handle dengan spasi = display name bukan username valid TikTok
       const hasValidHandle = handle && !handle.includes(' ');
       return hasValidHandle
@@ -351,4 +358,65 @@ export function buildProfileUrl(network, username, pageId, handle) {
     }
     default: return '';
   }
+}
+
+/**
+ * Jika platform_url dari PostForme masih format /video/{id} (tanpa @username),
+ * coba tambahkan handle/username akun agar URL lebih informatif.
+ * URL yang sudah punya /@username dikembalikan as-is — masking di output menangani tampilannya.
+ * @param {string} url
+ * @param {{ handle?: string|null, username?: string }} acct
+ */
+// Cek apakah string adalah TikTok handle valid: ASCII only, tanpa spasi, tanpa %
+function isValidTikHandle(raw) {
+  const h = (raw ?? '').replace(/^@/, '').trim();
+  if (!h) return false;
+  let decoded;
+  try { decoded = decodeURIComponent(h); } catch { decoded = h; }
+  return decoded.length > 0 && !decoded.includes(' ') && /^[\x00-\x7F]+$/.test(decoded);
+}
+
+export function normalizeTikTokFeedUrl(url, acct) {
+  if (!url || !url.includes('tiktok.com')) return url;
+  if (url.includes('/@')) {
+    const m = url.match(/tiktok\.com\/@([^/?#]+)\/video\/(\d+)/i);
+    if (m) {
+      let decoded;
+      try { decoded = decodeURIComponent(m[1]); } catch { decoded = m[1]; }
+      const handleValid = decoded && !decoded.includes(' ') && /^[\x00-\x7F]+$/.test(decoded);
+      if (handleValid) return url; // handle valid, kembalikan as-is
+      // Display name atau non-ASCII — coba acct.handle/username sebelum fallback ke bare
+      const videoId = m[2];
+      for (const candidate of [acct?.handle, acct?.username]) {
+        const h = (candidate ?? '').replace(/^@/, '').trim();
+        if (isValidTikHandle(h)) return `https://www.tiktok.com/@${h}/video/${videoId}`;
+      }
+      return `https://www.tiktok.com/video/${videoId}`;
+    }
+    return url;
+  }
+  const m = url.match(/\/video\/(\d+)/);
+  if (!m) return url;
+  for (const candidate of [acct?.handle, acct?.username]) {
+    const h = (candidate ?? '').replace(/^@/, '').trim();
+    if (isValidTikHandle(h)) return `https://www.tiktok.com/@${h}/video/${m[1]}`;
+  }
+  return url;
+}
+
+
+export function verifiedResultUrl({ ids, network, username, current }, results) {
+  const user = value => String(value || '').replace(/^@/, '').trim().toLowerCase();
+  const net = value => value === 'twitter' ? 'x' : value;
+  const matches = ids.flatMap(id => results.get(id) || []).filter(row =>
+    row.status === 'published' && net(row.network) === net(network) &&
+    user(username) && user(row.username) === user(username));
+  if (matches.length !== 1 || !/^https?:\/\//i.test(matches[0].url || '')) return '';
+  let url = normalizeXUrl(matches[0].url);
+  if (network === 'tiktok') url = normalizeTikTokFeedUrl(url, matches[0]);
+  if (!current || current === url || normalizeXUrl(current) === url) return url;
+  const video = value => value.match(/tiktok\.com\/(?:@[^/]+\/)?(?:video|photo)\/(\d+)/i)?.[1];
+  if (network === 'tiktok' && video(url) && video(current) === video(url) &&
+      !current.includes('/@') && url.includes('/@')) return url;
+  return '';
 }

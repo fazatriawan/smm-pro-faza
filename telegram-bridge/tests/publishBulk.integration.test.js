@@ -1,4 +1,5 @@
-import { describe, it, before, after, beforeEach } from 'node:test';
+import axios from 'axios';
+import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyTestEnv } from './helpers/testEnv.js';
 import {
@@ -16,35 +17,20 @@ const FIXTURE_ACCOUNTS = [
 ];
 
 let publishBulk;
-let clearSocialAccountsCache;
-let seedSocialAccountsCacheForTests;
-let setOutstandClientForTests;
-let resetOutstandClientForTests;
+let recordingClient;
 let filterSocialAccountIdsAlreadyLiveToday;
-
+const originalAdapter = axios.defaults.adapter;
 before(async () => {
-  const outstand = await import('../src/services/outstand.js');
-  publishBulk = outstand.publishBulk;
-  clearSocialAccountsCache = outstand.clearSocialAccountsCache;
-  seedSocialAccountsCacheForTests = outstand.seedSocialAccountsCacheForTests;
-  setOutstandClientForTests = outstand.setOutstandClientForTests;
-  resetOutstandClientForTests = outstand.resetOutstandClientForTests;
-
-  const dayUsage = await import('../src/utils/accountDayUsage.js');
-  filterSocialAccountIdsAlreadyLiveToday =
-    dayUsage.filterSocialAccountIdsAlreadyLiveToday;
+  axios.defaults.adapter = async config => {
+    if (config.method === 'get' && config.url === '/v1/social-accounts') {
+      return {data: {data: FIXTURE_ACCOUNTS}};
+    }
+    return recordingClient[config.method](config.url, JSON.parse(config.data));
+  };
+  ({publishBulk} = await import('../src/services/outstand.js'));
+  ({filterSocialAccountIdsAlreadyLiveToday} = await import('../src/utils/accountDayUsage.js'));
 });
-
-beforeEach(() => {
-  clearSocialAccountsCache();
-  resetOutstandClientForTests();
-  seedSocialAccountsCacheForTests(FIXTURE_ACCOUNTS);
-});
-
-after(() => {
-  resetOutstandClientForTests();
-  clearSocialAccountsCache();
-});
+after(() => { axios.defaults.adapter = originalAdapter; });
 
 const MEDIA = {
   instagram: [{ id: 'media-ig-1', url: 'https://cdn.test/qurban.jpg', filename: 'qurban.jpg' }],
@@ -56,7 +42,7 @@ describe('publishBulk integration (mock POST /v1/posts)', () => {
     const mock = createRecordingOutstandClient({
       postIds: ['ErFTA', 'th001'],
     });
-    setOutstandClientForTests(mock);
+    recordingClient = mock;
 
     const result = await publishBulk({
       baseCaption: 'QURBAN campaign',
@@ -112,7 +98,7 @@ describe('publishBulk integration (mock POST /v1/posts)', () => {
     assert.deepEqual(allowed, ['T7ck1', 'SH98J']);
 
     const mock = createRecordingOutstandClient({ postIds: ['7it8W'] });
-    setOutstandClientForTests(mock);
+    recordingClient = mock;
 
     await publishBulk({
       baseCaption: 'QURBAN',
