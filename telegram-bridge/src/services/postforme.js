@@ -224,34 +224,40 @@ client.interceptors.response.use(undefined, err => {
   throw err;
 });
 
-// Space out GETs from polling, manual refresh and feed checks. Reserve eight
-// requests per minute for uploads and publishing in this process.
-const readTimes = [];
+// Space out every PostForme request from this process — polling, manual
+// refresh, feed checks, publish submissions, cancels and media uploads
+// all draw from the same 32-per-60s budget, safely under PostForme's
+// documented ~40/min limit.
+const requestTimes = [];
 let readQueue = Promise.resolve();
 
 async function acquireReadSlot() {
   if (blockedUntil > Date.now()) throw accountLimitError();
-  const last = readTimes.at(-1);
+  const last = requestTimes.at(-1);
   if (last !== undefined) {
     const spacing = last + 300 - performance.now();
     if (spacing > 0) await sleep(Math.ceil(spacing));
   }
   if (blockedUntil > Date.now()) throw accountLimitError();
   const now = performance.now();
-  while (readTimes.length && now - readTimes[0] >= 60000) readTimes.shift();
-  if (readTimes.length >= 32) {
-    blockedUntil = Date.now() + Math.ceil(60000 - (now - readTimes[0]));
+  while (requestTimes.length && now - requestTimes[0] >= 60000) requestTimes.shift();
+  if (requestTimes.length >= 32) {
+    blockedUntil = Date.now() + Math.ceil(60000 - (now - requestTimes[0]));
     throw accountLimitError();
   }
-  readTimes.push(now);
+  requestTimes.push(now);
 }
 
+// PostForme's rate limit counts every request, not just GETs — a burst of
+// publish/cancel/media POSTs can exceed it on its own even while GETs stay
+// under budget. Route every method through the same shared slot so the
+// limiter reflects total traffic, not just reads. Throwing here happens
+// before the request is ever dispatched, so it is always safe to retry —
+// never an ambiguous "maybe sent" state.
 client.interceptors.request.use(async config => {
-  if (config.method === 'get') {
-    const slot = readQueue.then(acquireReadSlot);
-    readQueue = slot.catch(() => {});
-    await slot;
-  }
+  const slot = readQueue.then(acquireReadSlot);
+  readQueue = slot.catch(() => {});
+  await slot;
   return config;
 });
 
@@ -489,9 +495,12 @@ export async function uploadMediaBuffer({ buffer, filename, mimeType }) {
       break;
     } catch (err) {
       const status = err.response?.status;
-      const isRateLimit = status === 429 || String(err.response?.data?.code ?? '').includes('rate_limit');
+      const isLimiter = err.code === 'POSTFORME_ACCOUNTS_LIMIT';
+      const isRateLimit = isLimiter || status === 429 || String(err.response?.data?.code ?? '').includes('rate_limit');
       if (isRateLimit && attempt < 3) {
-        const retryAfter = Number(err.response?.headers?.['retry-after'] || 10) * (attempt + 1);
+        const retryAfter = isLimiter
+          ? err.retrySeconds
+          : Number(err.response?.headers?.['retry-after'] || 10) * (attempt + 1);
         log.warn({ attempt, retryAfter }, '[PostForme] create-upload-url rate limited — retry');
         await sleep(retryAfter * 1000);
         continue;
@@ -754,10 +763,18 @@ export async function sendPostformeBatch({ accounts, payload }) {
       response = await client.post('/v1/social-posts', payload);
     } catch (err) {
       const status = err.response?.status;
-      if (status === 429 && attempt < 2) {
-        await sleep(1000 * (Number(err.response.headers?.['retry-after']) || 5));
+      const isLimiter = err.code === 'POSTFORME_ACCOUNTS_LIMIT';
+      if ((status === 429 || isLimiter) && attempt < 2) {
+        const waitMs = isLimiter
+          ? err.retrySeconds * 1000
+          : 1000 * (Number(err.response.headers?.['retry-after']) || 5);
+        await sleep(waitMs);
         continue;
       }
+      // Thrown by our own limiter before the request was ever sent — never
+      // ambiguous, so preserve .code/.retrySeconds for callers instead of
+      // flattening it into an opaque, unrecognized error.
+      if (isLimiter) throw err;
       const failure = new Error(formatError(err));
       failure.rejected = [400, 401, 403, 404, 413, 422, 429].includes(status);
       throw failure;
