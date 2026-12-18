@@ -121,7 +121,7 @@ export function resetAutoFixLinksCooldown() {
 
 function scheduleAutoFixLinks(netCounts) {
   if (!_autoFixLinksCallback) return;
-  const totalPending = Object.values(netCounts || {}).reduce((s, n) => s + (n.pending || 0), 0);
+  const totalPending = Object.values(netCounts || {}).reduce((s, n) => s + (n.pending || 0) + (n.unknown || 0), 0);
   if (_autoFixLinksTimer) { clearTimeout(_autoFixLinksTimer); _autoFixLinksTimer = null; }
   if (totalPending > 0) return;
   // Jangan schedule ulang kalau baru jalan dalam 1 jam terakhir
@@ -400,7 +400,7 @@ function buildWideSheetFromAccounts(event) {
     // Jangan turunkan status — live > failed > pending
     const existing = row.byInstruction.get(acc.instructionId);
     if (existing) {
-      const rank = { published: 3, failed: 2, pending: 1 };
+      const rank = { published: 4, unknown: 3, failed: 2, pending: 1 };
       const eRank = rank[existing.status] ?? 1;
       const nRank = rank[acc.status] ?? 1;
       if (nRank >= eRank) row.byInstruction.set(acc.instructionId, acc);
@@ -464,17 +464,18 @@ function buildWideSheetFromAccounts(event) {
     if (!netCounts[net]) netCounts[net] = { published: 0, failed: 0, pending: 0 };
     let rowPublished = 0;
     let rowFailed = 0;
-    let rowPending = 0;
+    let rowUnknown = 0;
     for (const acc of row.byInstruction.values()) {
       const st = (acc.status || 'pending').toLowerCase();
       if (st === 'published') rowPublished += 1;
       else if (st === 'failed') rowFailed += 1;
-      else rowPending += 1;
+      else if (st === 'unknown') rowUnknown += 1;
     }
     netCounts[net].published += rowPublished;
     // Hitung gagal/pending hanya jika akun tidak punya satu pun link live
     if (rowPublished === 0) {
-      if (rowFailed > 0) netCounts[net].failed += 1;
+      if (rowUnknown > 0) netCounts[net].unknown = (netCounts[net].unknown || 0) + 1;
+      else if (rowFailed > 0) netCounts[net].failed += 1;
       else netCounts[net].pending += 1;
     }
   }
@@ -821,13 +822,9 @@ export async function rewriteDailyTabFromAccounts(event) {
     let accounts = annotated;
     if (postIds.length > 0) {
       try {
-        const freshIds = new Set(annotated.map((a) => a.postId).filter(Boolean));
-        // Network yang sudah punya data baru — baris dari network lain (mis. IG yang belum
-        // dikembalikan PostForme) tetap diambil dari sheet meski post ID-nya sama.
-        const networksWithFreshData = new Set(
-          annotated.map((a) => (a.network || '').toLowerCase()).filter(Boolean)
-        );
-        const sheetFallback = await readPriorAccountsFromWideSheet(tabName, freshIds, networksWithFreshData);
+        // A partial batch may omit another account on the same platform and post.
+        // Match the prior rows by account + post below.
+        const sheetFallback = await readPriorAccountsFromWideSheet(tabName, new Set());
         if (sheetFallback.length > 0) {
           log.info(
             { fresh: annotated.length, fallback: sheetFallback.length, tab: tabName },
@@ -853,9 +850,12 @@ export async function rewriteDailyTabFromAccounts(event) {
             return !!(m && /^[\x00-\x7F]+$/.test(m[1]) && m[1].toLowerCase() !== 'username');
           };
           const priorByKey = new Map();
+          const priorLive = new Set();
           for (const acc of sheetFallback) {
-            if (!acc.postId || !acc.url) continue;
+            if (!acc.postId) continue;
             const k = `${(acc.network || '').toLowerCase()}:${(acc.username || '').replace(/^@/, '').toLowerCase()}:${acc.postId}`;
+            if (acc.status === 'published') priorLive.add(k);
+            if (!acc.url) continue;
             if (!priorByKey.has(k) || isValidTikHandleUrl(acc.url)) {
               priorByKey.set(k, acc.url);
             }
@@ -864,6 +864,7 @@ export async function rewriteDailyTabFromAccounts(event) {
             if (!acc.postId) continue;
             const net = (acc.network || '').toLowerCase();
             const k = `${net}:${(acc.username || '').replace(/^@/, '').toLowerCase()}:${acc.postId}`;
+            if (priorLive.has(k)) acc.status = 'published';
             const priorUrl = priorByKey.get(k);
             if (!priorUrl) continue;
             if (!acc.url) {
@@ -1273,6 +1274,13 @@ function collectPostIdsFromDailyRows(header, rows) {
     }
   }
   return [...ids];
+}
+
+export async function readUnresolvedPostIds(tabName) {
+  const accounts = await readPriorAccountsFromWideSheet(tabName, new Set());
+  return [...new Set(accounts
+    .filter(a => a.status === 'unknown' || a.status === 'pending')
+    .map(a => a.postId).filter(Boolean))];
 }
 
 export async function readPostIdsFromDailyTab(tabName) {

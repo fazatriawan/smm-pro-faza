@@ -4435,7 +4435,12 @@ export function createBot() {
     const pubName = pub === 'postforme' ? 'PostForme' : 'Woopsocial';
     // PostForme: API adalah sumber kebenaran; arsip bisa mengandung post ID dari hari lain
     const extraPostIds = pub === 'postforme' ? [] : getTodayArchivedPostIds(ctx.chat.id);
-    const data = await collectTodayPublishLinks({ extraPostIds, _forceIndividual: true });
+    const data = await collectTodayPublishLinks({
+      extraPostIds, _forceIndividual: true,
+      onWait: seconds => ctx.reply(
+        `⏳ PostForme membatasi pengecekan. Bot otomatis mencoba lagi dalam ${seconds} detik. Tidak perlu ulang /refresh.`
+      ).catch(() => {}),
+    });
 
     if (!data.postIds.length) {
       throw new Error(
@@ -4464,7 +4469,7 @@ export function createBot() {
     );
 
     // Step 3: tulis Sheets di background — tidak blokir user
-    void (async () => {
+    await (async () => {
       try {
         // Guard: jika data dari API jauh lebih sedikit dari yang diharapkan, jangan timpa sheet
         const sessionExpected = getSession(ctx.chat.id).lastPublish?.selectedAccountIds?.length || 0;
@@ -4501,18 +4506,20 @@ export function createBot() {
           const totalLive  = Object.values(nc).reduce((s, v) => s + (v.published || 0), 0);
           const totalFail  = Object.values(nc).reduce((s, v) => s + (v.failed   || 0), 0);
           const totalPend  = Object.values(nc).reduce((s, v) => s + (v.pending  || 0), 0);
+          const totalUnknown = Object.values(nc).reduce((s, v) => s + (v.unknown || 0), 0);
           const NET_ORDER2 = ['instagram','facebook','tiktok','threads','youtube','x','twitter'];
-          const sortedNets2 = [...NET_ORDER2.filter(n => nc[n]), ...Object.keys(nc).filter(n => !NET_ORDER2.includes(n) && n && n !== 'unknown')];
+          const sortedNets2 = [...NET_ORDER2.filter(n => nc[n]), ...Object.keys(nc).filter(n => !NET_ORDER2.includes(n) && n)];
           const netLines2 = sortedNets2.map((net) => {
             const { published: lv, failed: fl, pending: pd } = nc[net];
             const label = getNetworkShortLabel(net) || net.toUpperCase();
             const parts = [];
             if (lv) parts.push(`${lv} live`);
             if (fl) parts.push(`<b>${fl} gagal</b>`);
+            if (nc[net].unknown) parts.push(`${nc[net].unknown} belum pasti`);
             if (pd) parts.push(`${pd} pending`);
             return `• ${label}: ${parts.join(' · ')}`;
           });
-          mergedSummaryLine = `\n✅ <b>${totalLive} live</b> · ${totalFail} gagal · ${totalPend} pending\n` + netLines2.join('\n');
+          mergedSummaryLine = `\n✅ <b>${totalLive} live</b> · ${totalFail} gagal · ${totalPend} pending · ${totalUnknown} belum pasti\n` + netLines2.join('\n');
         }
         await ctx.reply(
           `📊 Sheets <b>${tabName}</b> tersimpan: ${result.recorded} baris` +
@@ -4574,25 +4581,26 @@ export function createBot() {
     })();
   }
 
+  let refreshing = false;
   async function runSyncTodayCommand(ctx) {
-    const pub = getActivePublisher();
-    const pubName = pub === 'postforme' ? 'PostForme' : 'Woopsocial';
-    await ctx.reply(
-      `⏳ Mengambil status terbaru ${pubName} → Sheets (*${getDailyTabName()}*)…`,
-      { parse_mode: 'Markdown' }
-    );
+    if (refreshing) {
+      await ctx.reply('⏳ Sinkronisasi Sheets sedang berjalan. Tunggu hasilnya.');
+      return;
+    }
+    refreshing = true;
     try {
-      await Promise.race([
-        replySyncTodayResult(ctx),
-        new Promise((_, reject) =>
-          setTimeout(
-            () => reject(new Error(`${pubName} API lambat, coba lagi dalam 1 menit.`)),
-            180_000
-          )
-        ),
-      ]);
+      const pubName = getActivePublisher() === 'postforme' ? 'PostForme' : 'Woopsocial';
+      await ctx.reply(`⏳ Mengambil status terbaru ${pubName} → Sheets (*${getDailyTabName()}*)…`,
+        { parse_mode: 'Markdown' });
+      await replySyncTodayResult(ctx);
     } catch (err) {
-      await ctx.reply(`❌ ${err.message}`);
+      if (err.retrySeconds) {
+        await ctx.reply(`⏳ Batas permintaan masih aktif. Coba /refresh setelah ${err.retrySeconds} detik. Sheets belum diubah.`);
+      } else {
+        await ctx.reply(`❌ ${err.message}`);
+      }
+    } finally {
+      refreshing = false;
     }
   }
 
@@ -5199,8 +5207,8 @@ export function createBot() {
       // dihapus setelah diproses. Coba batch dulu, fallback ke getPost per-ID.
       const resultMap = await getPostResultsBatch(postIds);
       const rawAccounts = [];
-      for (const [, accts] of resultMap) {
-        rawAccounts.push(...accts);
+      for (const [postId, accts] of resultMap) {
+        rawAccounts.push(...accts.map(a => ({ ...a, postId, accountId: a.id })));
       }
 
       // Fallback ke getPost jika endpoint results tidak mengembalikan data
@@ -6485,7 +6493,7 @@ export function createBot() {
 
   bot.on('text', handleTextMessage);
 
-  bot.catch((err, ctx) => {
+  bot.catch(async (err, ctx) => {
     log.error(
       { err: err?.message || String(err), stack: err?.stack },
       `[Bot] unhandled: ${err?.message || err}`,
@@ -6512,6 +6520,11 @@ export function createBot() {
             `Cek status: \`/links ${postIds}\` atau \`/syncsheet ${postIds}\``
         )
         .catch(() => {});
+      return;
+    }
+
+    if (err?.code === 'POSTFORME_ACCOUNTS_LIMIT') {
+      await ctx.reply(`⏳ PostForme membatasi permintaan. Tunggu ${err.retrySeconds} detik sebelum mencoba lagi. Cek /status sebelum mengirim ulang.`).catch(() => {});
       return;
     }
 

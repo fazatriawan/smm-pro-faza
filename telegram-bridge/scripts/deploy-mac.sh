@@ -14,6 +14,9 @@ LOCAL_CONFIG="$(dirname "$0")/../src/config"
 echo "📦 Upload bot.js..."
 scp -i "$KEY" "$LOCAL_SERVICES/bot.js" "$HOST:$REMOTE_SERVICES/bot.js"
 
+echo "📦 Upload ai.js..."
+scp -i "$KEY" "$LOCAL_SERVICES/ai.js" "$HOST:$REMOTE_SERVICES/ai.js"
+
 echo "📦 Upload sheets.js..."
 scp -i "$KEY" "$LOCAL_SERVICES/sheets.js" "$HOST:$REMOTE_SERVICES/sheets.js"
 

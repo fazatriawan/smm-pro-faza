@@ -40,7 +40,7 @@ export const uploadAllMediaFromDrive = (...a) => woopsocial.uploadAllMediaFromDr
 export const formatPostStatusReport = (...a) => woopsocial.formatPostStatusReport(...a);
 export const listPostIdsForDailyTab = (tabName, ...a) =>
   getActivePublisher() === 'postforme'
-    ? postforme.listRecentPostIds({ date: tabName })
+    ? postforme.listRecentPostIds({ date: tabName, refresh: a[0]?.refresh })
     : woopsocial.listPostIdsForDailyTab(tabName, ...a);
 
 export const cancelOutstandPost = (...a) => {
@@ -54,7 +54,7 @@ export const cancelOutstandPost = (...a) => {
  * @param {string[]} postIds
  * @returns {Promise<Map<string, Array>>}
  */
-export const getPostResultsBatch = (postIds) => {
-  if (getActivePublisher() === 'postforme') return postforme.getPostResultsBatch(postIds);
+export const getPostResultsBatch = (postIds, options) => {
+  if (getActivePublisher() === 'postforme') return postforme.getPostResultsBatch(postIds, options);
   return Promise.resolve(new Map());
 };

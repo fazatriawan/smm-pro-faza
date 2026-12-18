@@ -209,7 +209,8 @@ export async function generateCaptionsByNetwork(context) {
   if (Object.keys(byNetwork).length < uniqueNets.length) {
     const provider = tokenplusClient ? 'TokenPlus' : 'OpenAI';
     log.warn(`[${provider}] Multi-platform parse incomplete, fallback single caption`);
-    const single = await generateCaption(context);
+    // Jangan panggil generateCaption(context): ia memanggil fungsi ini lagi → rekursi tanpa akhir.
+    const single = Object.values(byNetwork)[0] || normalizeCaptionBody(raw);
     const fallback = buildCaptionsByNetwork(single, uniqueNets, required);
     for (const net of uniqueNets) {
       if (!byNetwork[net]) byNetwork[net] = fallback[net];

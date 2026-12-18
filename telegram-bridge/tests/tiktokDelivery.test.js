@@ -50,6 +50,66 @@ test('TikTok polling error stays uncertain through retry, until the exact accoun
   assert.equal(result.status,'published');
 });
 
+test('expired TikTok token rejected before any upload is a definitive failure, not belum pasti', async t => {
+  applyTestEnv();
+  const dir = mkdtempSync(join(tmpdir(),'tiktok-401-'));
+  process.env.DATA_DIR = dir;
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const original = axios.defaults.adapter;
+  t.after(()=>{axios.defaults.adapter = original;});
+  axios.defaults.adapter = async config => {
+    let data;
+    if (config.url === '/v1/social-accounts') data = [{id:'account',platform:'tiktok',username:'Rani Haryani'}];
+    else if (config.url === '/v1/social-post-results') data = [{
+      post_id:'p', social_account_id:'account', success:false, error:'Failed to post to TikTok', platform_data:null,
+      details: {
+        error: { response: { status: 401, data: { error: { code: 'access_token_invalid' } } } },
+        requests: [{ refreshRequest: {} }, { creatorRequest: '' }],
+        responses: [],
+      },
+    }];
+    else throw new Error('Unexpected request ' + config.url);
+    return {status:200,data:{data},headers:{},config};
+  };
+  const { getPostResults } = await import('../src/services/postforme.js?expired-token');
+  const { sheetStatusLabel, sheetNoteForAccount } = await import('../src/utils/postStatus.js');
+  const [result] = await getPostResults('p');
+  assert.equal(result.status,'failed');
+  assert.equal(result._rawDetails, undefined);
+  assert.notEqual(sheetStatusLabel(result.status),'🔎 Belum pasti');
+  assert.equal(sheetNoteForAccount(result), 'Token TikTok kedaluwarsa — reconnect akun di PostForme.');
+});
+
+test('batch and individual lookups classify the same pre-upload 401 identically', async t => {
+  applyTestEnv();
+  const dir = mkdtempSync(join(tmpdir(),'tiktok-401-batch-'));
+  process.env.DATA_DIR = dir;
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const original = axios.defaults.adapter;
+  t.after(()=>{axios.defaults.adapter = original;});
+  const details = {
+    error: { response: { status: 401, data: { error: { code: 'access_token_invalid' } } } },
+    requests: [{ refreshRequest: {} }, { creatorRequest: '' }],
+    responses: [],
+  };
+  axios.defaults.adapter = async config => {
+    let data;
+    if (config.url === '/v1/social-accounts') data = [{id:'account',platform:'tiktok',username:'Rani Haryani'}];
+    else if (config.url === '/v1/social-post-results') data = [{
+      post_id:'p', social_account_id:'account', success:false, error:'Failed to post to TikTok', platform_data:null, details,
+    }];
+    else throw new Error('Unexpected request ' + config.url);
+    return {status:200,data:{data},headers:{},config};
+  };
+  const { getPostResults, getPostResultsBatch } = await import('../src/services/postforme.js?expired-token-batch');
+  const [individual] = await getPostResults('p');
+  const [batch] = (await getPostResultsBatch(['p'])).get('p');
+  assert.equal(individual.status, 'failed');
+  assert.equal(batch.status, 'failed');
+  assert.equal(individual.error, batch.error);
+  assert.equal(batch._rawDetails, undefined);
+});
+
 const CAPTION = 'Dari Pemuda Lintas Iman, tokoh agama.\n#StopKekerasan #JagaIndonesia';
 const realFeedItem = (over = {}) => ({
   platform_account_id: 'x', platform_post_id: '7717274033439477025', platform: 'tiktok',

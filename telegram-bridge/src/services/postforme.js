@@ -13,7 +13,7 @@ import {
 import { createLogger } from '../utils/logger.js';
 import { dataPath } from '../utils/dataPath.js';
 
-import { needsTikTokVerification, matchTikTokFeed } from '../utils/tiktokDelivery.js';
+import { needsTikTokVerification, matchTikTokFeed, isDefinitiveTikTokFailure, describeDefinitiveTikTokFailure } from '../utils/tiktokDelivery.js';
 
 const log = createLogger('postforme');
 
@@ -23,6 +23,41 @@ let _accountsCache = null;
 let _accountsCacheTime = 0;
 let _accountsInflight = null;
 const ACCOUNTS_CACHE_TTL_MS = 15 * 60 * 1000;
+
+// listSocialAccounts()/getCachedAccounts() only return *connected* accounts,
+// so a disconnected/reconnected account's real username+platform would
+// otherwise be lost (shown as network "unknown", username raw "spc_..." id)
+// the moment it drops out of that list. fetchAccounts() already pages the
+// full unfiltered list every refresh — persist identity for every account
+// it has ever seen (connected or not) so reports can still show who an
+// account was, at zero extra PostForme requests. Never used to decide
+// whether an account can be published to — only for display/reporting.
+const IDENTITY_CACHE_FILE = dataPath('account-identity-cache.json');
+/** @type {Map<string, {network: string, username: string}>} */
+let _identityCache = new Map();
+try {
+  if (existsSync(IDENTITY_CACHE_FILE)) {
+    const raw = JSON.parse(readFileSync(IDENTITY_CACHE_FILE, 'utf8'));
+    _identityCache = new Map(Object.entries(raw));
+  }
+} catch (err) {
+  log.warn({ err: err.message }, '[PostForme] gagal baca account-identity-cache, mulai dari kosong');
+}
+
+function _saveIdentityCacheToDisk() {
+  try {
+    const dir = dirname(IDENTITY_CACHE_FILE);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    writeFileSync(IDENTITY_CACHE_FILE, JSON.stringify(Object.fromEntries(_identityCache)), 'utf8');
+  } catch (err) {
+    log.warn({ err: err.message }, '[PostForme] gagal simpan account-identity-cache');
+  }
+}
+
+/** Known username+network for any account PostForme has ever returned, connected or not. */
+export function getAccountIdentity(id) {
+  return _identityCache.get(String(id ?? '')) || null;
+}
 
 // Cache menyimpan target serta hasil per akun terakhir yang diketahui.
 // Cache juga disimpan ke disk supaya survive restart bot.
@@ -171,12 +206,91 @@ function groupAccountsByNetwork(socialAccountIds, allAccounts) {
 
 // ─── Accounts ────────────────────────────────────────────────────────────────
 
-export async function getCachedAccounts() {
-  if (_accountsCache && Date.now() - _accountsCacheTime < ACCOUNTS_CACHE_TTL_MS) {
+let blockedUntil = 0;
+
+function retryDelay(header) {
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000);
+  const date = Date.parse(header);
+  return date > Date.now() ? date - Date.now() : 60000;
+}
+
+// Background polling and interactive publishing share the same API quota.
+client.interceptors.response.use(undefined, err => {
+  if (err.response?.status === 429) {
+    const delay = retryDelay(err.response.headers?.['retry-after']);
+    blockedUntil = Math.max(blockedUntil, Date.now() + delay);
+  }
+  throw err;
+});
+
+// Space out GETs from polling, manual refresh and feed checks. Reserve eight
+// requests per minute for uploads and publishing in this process.
+const readTimes = [];
+let readQueue = Promise.resolve();
+
+async function acquireReadSlot() {
+  if (blockedUntil > Date.now()) throw accountLimitError();
+  const last = readTimes.at(-1);
+  if (last !== undefined) {
+    const spacing = last + 300 - performance.now();
+    if (spacing > 0) await sleep(Math.ceil(spacing));
+  }
+  if (blockedUntil > Date.now()) throw accountLimitError();
+  const now = performance.now();
+  while (readTimes.length && now - readTimes[0] >= 60000) readTimes.shift();
+  if (readTimes.length >= 32) {
+    blockedUntil = Date.now() + Math.ceil(60000 - (now - readTimes[0]));
+    throw accountLimitError();
+  }
+  readTimes.push(now);
+}
+
+client.interceptors.request.use(async config => {
+  if (config.method === 'get') {
+    const slot = readQueue.then(acquireReadSlot);
+    readQueue = slot.catch(() => {});
+    await slot;
+  }
+  return config;
+});
+
+function accountLimitError() {
+  const retrySeconds = Math.max(1, Math.ceil((blockedUntil - Date.now()) / 1000));
+  return Object.assign(new Error('PostForme 429 — tunggu ' + retrySeconds + ' detik'), {
+    code: 'POSTFORME_ACCOUNTS_LIMIT', retrySeconds,
+  });
+}
+
+async function readPage(path, config, refresh) {
+  for (;;) {
+    try {
+      return await client.get(path, config);
+    } catch (err) {
+      if (err.response?.status !== 429 && err.code !== 'POSTFORME_ACCOUNTS_LIMIT') throw err;
+      const limited = accountLimitError();
+      if (!refresh || refresh.remaining === 0 || blockedUntil > refresh.deadline) throw limited;
+      refresh.remaining--;
+      await refresh.onWait(limited.retrySeconds);
+      await sleep(Math.max(0, blockedUntil - Date.now()) + 250);
+    }
+  }
+}
+
+export function getCachedAccounts() {
+  return loadAccounts(ACCOUNTS_CACHE_TTL_MS);
+}
+
+export function listSocialAccounts() {
+  return loadAccounts(60000);
+}
+
+async function loadAccounts(maxAge) {
+  if (_accountsCache && Date.now() - _accountsCacheTime < maxAge) {
     return _accountsCache;
   }
   if (_accountsInflight) return _accountsInflight;
-  _accountsInflight = listSocialAccounts()
+  _accountsInflight = fetchAccounts()
     .then((data) => {
       _accountsCache = data;
       _accountsCacheTime = Date.now();
@@ -240,27 +354,32 @@ export function invalidateAccountsCache() {
   _accountsCacheTime = 0;
 }
 
-export async function listSocialAccounts() {
+async function fetchAccounts() {
   const PAGE_LIMIT = 100;
   const MAX_PAGES = 25;
   /** @type {any[]} */
   const allRaw = [];
   let currentOffset = 0;
 
+  const deadline = Date.now() + 130000;
   for (let page = 1; page <= MAX_PAGES; page++) {
     let res;
     const params = { limit: PAGE_LIMIT, offset: currentOffset };
 
     for (let attempt = 0; attempt < 3; attempt++) {
+      while (blockedUntil > Date.now()) {
+        const wait = blockedUntil - Date.now();
+        if (blockedUntil > deadline || wait > 65000) throw accountLimitError();
+        await sleep(wait);
+      }
       try {
         res = await client.get('/v1/social-accounts', { params });
         break;
       } catch (err) {
         const status = err.response?.status ?? 0;
-        if (status === 429 && attempt < 2) {
-          const wait = Number(err.response?.headers?.['retry-after'] || 10) * 1000;
-          log.warn({ attempt, wait }, `[PostForme] listSocialAccounts 429 — retry in ${wait}ms`);
-          await sleep(wait);
+        if (err.code === 'POSTFORME_ACCOUNTS_LIMIT') throw err;
+        if (status === 429) {
+          if (attempt === 2) throw accountLimitError();
           continue;
         }
         const detail = formatError(err);
@@ -307,6 +426,20 @@ export async function listSocialAccounts() {
     platformCounts[p] = (platformCounts[p] || 0) + 1;
   }
   log.info({ platformCounts }, '[PostForme] listSocialAccounts — platform counts dari raw API');
+
+  let identityChanged = false;
+  for (const a of allRaw) {
+    const id = String(a.id ?? '');
+    const network = toNetwork(a.platform ?? a.type ?? a.provider ?? '');
+    const username = a.username ?? a.name ?? a.handle ?? a.display_name ?? '';
+    if (!id || !network || !username) continue;
+    const prev = _identityCache.get(id);
+    if (prev?.network !== network || prev?.username !== username) {
+      _identityCache.set(id, { network, username });
+      identityChanged = true;
+    }
+  }
+  if (identityChanged) _saveIdentityCacheToDisk();
 
   const mapped = connected
     .map((a) => {
@@ -645,18 +778,24 @@ const FEED_CHECK_DELAY = 3 * 60_000;
 async function verifyTikTokResult(postId, account) {
   const network = account.network || _postResultCache.get(postId)?.post?.socialAccounts?.find(a => a.id === account.id)?.network;
   const published = account.status === 'published';
-  const ambiguous = needsTikTokVerification(network, account.error);
+  const ambiguous = needsTikTokVerification(network, account.error, account._rawDetails);
+  if (!published && !ambiguous && isDefinitiveTikTokFailure(account.error, account._rawDetails)) {
+    account = { ...account, error: describeDefinitiveTikTokFailure(account._rawDetails) || account.error };
+  }
+  if (account._rawDetails) { account = { ...account }; delete account._rawDetails; }
   if (network !== 'tiktok' && !ambiguous) return account;
   const direct = String(account.url || '').match(/^https:\/\/(?:www\.|m\.)?tiktok\.com\/(?:@[^/?#]+\/)?(?:video|photo)\/(\d+)(?:[/?#]|$)/i);
   // A publish operation ID, even if numeric, cannot identify a public video.
   account = { ...account, network: network || 'tiktok', platformPostId: direct?.[1] || null, url: direct ? account.url : '' };
   const cached = _postResultCache.get(postId)?.post?.socialAccounts?.find(a => a.id === account.id && a.feedConfirmed);
   if (cached) return cached;
-  if ((published && direct) || (!published && !ambiguous)) return account;
+  const awaitingResult = ['pending', 'unknown'].includes(account.status);
+  if ((published && direct) || (!published && !ambiguous && !awaitingResult)) return account;
   const key = JSON.stringify([postId, account.id]);
-  const uncertain = published ? account : { ...account, status: 'unknown' };
+  const uncertain = ambiguous && !published ? { ...account, status: 'unknown' } : account;
   if (!account.id || !postId) return uncertain;
   const now = Date.now();
+  if (blockedUntil > now) return uncertain;
   const next = feedChecks.get(key);
   if ((!published && next == null) || next > now) {
     if (next == null) feedChecks.set(key, now + FEED_CHECK_DELAY);
@@ -730,7 +869,7 @@ function normalizePost(raw) {
  * @param {string[]} postIds
  * @returns {Promise<Map<string, Array<{id,network,username,status,platformPostId,url,error}>>>}
  */
-export async function getPostResultsBatch(postIds) {
+export async function getPostResultsBatch(postIds, refresh) {
   const ids = (postIds || []).filter(Boolean);
   if (!ids.length) return new Map();
   try {
@@ -756,9 +895,9 @@ export async function getPostResultsBatch(postIds) {
       let previousPage;
       try {
         for (;;) {
-          const { data } = await client.get('/v1/social-post-results', {
+          const { data } = await readPage('/v1/social-post-results', {
             params: { post_id: chunk, limit: PAGE_SIZE, offset }, paramsSerializer,
-          });
+          }, refresh);
           const items = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
           const signature = items.map(r => [r.id, r.post_id, r.social_account_id].join('/')).join('|');
           if (!items.length || signature === previousPage) break;
@@ -800,15 +939,17 @@ export async function getPostResultsBatch(postIds) {
       if (!ids.includes(pid)) continue;
       if (!byPostId.has(pid)) byPostId.set(pid, []);
       const acct = acctMap.get(String(r.social_account_id ?? ''));
+      const identity = acct ? null : getAccountIdentity(r.social_account_id);
       const status = r.success === true ? 'published' : (r.success === false || r.error) ? 'failed' : 'pending';
       byPostId.get(pid).push(await verifyTikTokResult(pid, {
         id: String(r.social_account_id ?? ''),
-        network: acct?.network || toNetwork(r.platform ?? r.network ?? ''),
-        username: acct?.username ?? '',
+        network: acct?.network || identity?.network || toNetwork(r.platform ?? r.network ?? ''),
+        username: acct?.username ?? identity?.username ?? '',
         status,
         platformPostId: r.platform_data?.id ?? r.platform_post_id ?? null,
         url: r.platform_data?.url ?? r.post_url ?? r.url ?? r.link ?? '',
         error: r.error ?? null,
+        _rawDetails: r.details ?? null,
       }));
     }
     // Deduplikasi per post: satu entri per social_account_id (ambil status terbaik)
@@ -842,6 +983,8 @@ export async function getPostResultsBatch(postIds) {
     }
     return byPostId;
   } catch (err) {
+    // Preserve 429 so /refresh does not fan out into one GET per post.
+    if (err.response?.status === 429 || err.code === 'POSTFORME_ACCOUNTS_LIMIT') throw err;
     log.warn({ postIds, err: err.message }, `[PostForme] getPostResultsBatch gagal: ${err.message}`);
     return new Map();
   }
@@ -873,15 +1016,17 @@ export async function getPostResults(postId) {
       const sid = String(r.social_account_id ?? '');
       const acct = acctMap.get(sid) ?? acctByExternal.get(sid);
       if (!acct) mismatches++;
+      const identity = acct ? null : getAccountIdentity(sid);
       const status = r.success === true ? 'published' : (r.success === false || r.error) ? 'failed' : 'pending';
       return {
         id: sid,
-        network: acct?.network || toNetwork(r.platform ?? r.network ?? ''),
-        username: acct?.username ?? r.username ?? r.account_username ?? '',
+        network: acct?.network || identity?.network || toNetwork(r.platform ?? r.network ?? ''),
+        username: acct?.username ?? identity?.username ?? r.username ?? r.account_username ?? '',
         status,
         platformPostId: r.platform_data?.id ?? r.platform_post_id ?? null,
         url: r.platform_data?.url ?? r.post_url ?? r.url ?? r.link ?? '',
         error: r.error ?? null,
+        _rawDetails: r.details ?? null,
       };
     });
     if (mismatches > 0) {
@@ -965,6 +1110,7 @@ export async function getPost(postId) {
         return { ...cached, socialAccounts, status: aggregateStatus(socialAccounts) };
       }
     }
+    if (status === 429 || err.code === 'POSTFORME_ACCOUNTS_LIMIT') throw accountLimitError();
     throw new Error(`PostForme getPost gagal: ${formatError(err)}`);
   }
 }
@@ -994,7 +1140,7 @@ export async function waitForPostsSettled(
     // Satu batch call untuk semua account results — ganti N individual getPostResults calls
     let batchResults = new Map();
     try {
-      batchResults = await getPostResultsBatch(postIds);
+      batchResults = await getPostResultsBatch(postIds.filter(id => !settledPids.has(id)));
     } catch (batchErr) {
       const bs = batchErr?.response?.status;
       log.warn({ status: bs }, '[PostForme] waitForPostsSettled batch error — tunggu interval');
@@ -1003,6 +1149,7 @@ export async function waitForPostsSettled(
     }
 
     for (const pid of postIds) {
+      if (settledPids.has(pid)) continue;
       const cached = _postResultCache.get(pid)?.post;
       const accounts = new Map((cached?.socialAccounts || []).map(a => [a.id, a]));
       for (const account of batchResults.get(pid) || []) {
@@ -1065,12 +1212,12 @@ export async function cancelPost(postId) {
   }
 }
 
-export async function listRecentPostIds({ daysBack = 1, date } = {}) {
+export async function listRecentPostIds({ daysBack = 1, date, refresh } = {}) {
   try {
     const since = new Date(Date.now() - Math.max(daysBack, 3) * 86_400_000).toISOString();
-    const res = await client.get('/v1/social-posts', {
+    const res = await readPage('/v1/social-posts', {
       params: { limit: 50, created_after: since },
-    });
+    }, refresh);
     const body = res.data;
     const posts = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
 
@@ -1087,7 +1234,8 @@ export async function listRecentPostIds({ daysBack = 1, date } = {}) {
     }
 
     return posts.map((p) => String(p.id)).filter(Boolean);
-  } catch {
+  } catch (err) {
+    if (refresh && err.retrySeconds) throw err;
     return [];
   }
 }
