@@ -2,11 +2,13 @@ import { env } from '../config/env.js';
 import { nowIsoUtc } from '../utils/wibTime.js';
 import { createLogger } from '../utils/logger.js';
 import { getPost, getPostResultsBatch, listPostIdsForDailyTab, getActivePublisher } from './publisher.js';
+import { getTodayPostIds } from '../utils/todayPostIds.js';
 
 const log = createLogger('today-publish');
 import {
   getDailyTabName,
   readPostIdsFromDailyTab,
+  readUnresolvedPostIds,
   rewriteDailyTabFromAccounts,
 } from './sheets.js';
 import {
@@ -101,9 +103,9 @@ async function fetchAccountsForPostIds(postIds, options = {}) {
   // PostForme: pakai batch query ke /v1/social-post-results — 1 request untuk semua postId
   // menghindari rate limit dari N request parallel
   if (getActivePublisher() === 'postforme') {
-    let batchRateLimited = false;
+    let batchRateLimited = null;
     try {
-      const batchResults = await getPostResultsBatch(postIds);
+      const batchResults = await getPostResultsBatch(postIds, options.refresh);
       for (const [postId, socialAccounts] of batchResults) {
         if (!socialAccounts.length) continue;
         const syntheticPost = { id: postId, status: 'published', socialAccounts, caption: '', scheduledAt: null };
@@ -116,16 +118,19 @@ async function fetchAccountsForPostIds(postIds, options = {}) {
       const msg = String(err?.message || '');
       if (msg.includes('rate_limited') || msg.includes('429') || msg.toLowerCase().includes('rate limit')) {
         log.warn('[Today] PostForme batch rate limit — skip fallback per-post');
-        batchRateLimited = true;
+        batchRateLimited = err;
       } else {
         log.warn({ err: msg }, `[Today] getPostResultsBatch gagal: ${msg}`);
       }
     }
-    if (batchRateLimited) return accounts;
+    if (batchRateLimited) {
+      if (options._forceIndividual) throw batchRateLimited;
+      return accounts;
+    }
 
     // Jika batch kosong, coba individual getPost per-postId (lambat tapi reliable)
     // Hanya jika caller butuh data lengkap (forceIndividual) — hindari lambatkan auto-refresh loop
-    if (!accounts.length && options?._forceIndividual) {
+    if (!accounts.length && options?._forceIndividual && postIds.length <= 5) {
       log.info({ count: postIds.length }, '[Today] batch kosong — fallback getPost per-post');
       for (const postId of postIds) {
         await new Promise((r) => setTimeout(r, 200));
@@ -138,10 +143,7 @@ async function fetchAccountsForPostIds(postIds, options = {}) {
           }
         } catch (err) {
           const status = err?.response?.status;
-          if (status === 429) {
-            log.warn('[Today] getPost fallback 429 — stop');
-            break;
-          }
+          if (status === 429 || err.code === 'POSTFORME_ACCOUNTS_LIMIT') throw err;
           // post tidak ada / error lain: lewati
         }
       }
@@ -180,6 +182,9 @@ async function fetchAccountsForPostIds(postIds, options = {}) {
  */
 export async function collectTodayPublishLinks(options = {}) {
   const tabName = options.tabName || getDailyTabName();
+  const refresh = getActivePublisher() === 'postforme' && options.onWait
+    ? {onWait: options.onWait, remaining: 2, deadline: Date.now() + 130000}
+    : null;
 
   // PostForme: skip sheet — API is source of truth for today's posts.
   // Old post IDs from previous days can pollute the Sheet tab when accumulated
@@ -199,13 +204,14 @@ export async function collectTodayPublishLinks(options = {}) {
   let fromApi = [];
   if (!options.sheetsOnly) {
     try {
-      fromApi = await Promise.race([
+      fromApi = refresh ? await listPostIdsForDailyTab(tabName, {refresh}) : await Promise.race([
         listPostIdsForDailyTab(tabName),
         new Promise((_, reject) =>
           setTimeout(() => reject(new Error('timeout')), FETCH_TIMEOUT_MS)
         ),
       ]);
     } catch (err) {
+      if (err.retrySeconds) throw err;
       log.warn({ err: err.message }, `[Today] list publisher posts: ${err.message}`);
     }
   }
@@ -223,14 +229,29 @@ export async function collectTodayPublishLinks(options = {}) {
     }
   }
 
+  // Sumber ketiga: file lokal yang ditulis saat registerPublishContext.
+  // Survive bot restart; PostForme sudah hapus post dari API tapi kita masih ingat ID-nya.
+  let fromFile = [];
+  if (getActivePublisher() === 'postforme') {
+    fromFile = await getTodayPostIds().catch(() => []);
+    if (fromFile.length) {
+      log.info({ count: fromFile.length }, '[Today] post IDs dari file lokal');
+    }
+  }
+
+  if (getActivePublisher() === 'postforme' && fromApi.length && options._forceIndividual) {
+    // Older unresolved posts can fall outside the latest 50 returned by PostForme.
+    fromSheetFallback = await readUnresolvedPostIds(tabName);
+  }
+
   const extra = (options.extraPostIds || []).filter(Boolean);
   if (extra.length) {
     log.info({ count: extra.length }, '[Today] extra post IDs dari arsip');
   }
 
-  const postIds = [...new Set([...fromSheet, ...fromApi, ...fromSheetFallback, ...extra])];
-  log.info({ tabName, fromSheet: fromSheet.length, fromApi: fromApi.length, extra: extra.length, postIds }, '[Today] postIds final');
-  const rawAccounts = postIds.length ? await fetchAccountsForPostIds(postIds, options) : [];
+  const postIds = [...new Set([...fromSheet, ...fromApi, ...fromSheetFallback, ...fromFile, ...extra])];
+  log.info({ tabName, fromSheet: fromSheet.length, fromApi: fromApi.length, fromFile: fromFile.length, extra: extra.length, postIds }, '[Today] postIds final');
+  const rawAccounts = postIds.length ? await fetchAccountsForPostIds(postIds, {...options, refresh}) : [];
   const accounts = reconcileSheetAccounts(rawAccounts);
   const meta = summarizeSheetAccounts(accounts);
 
