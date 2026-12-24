@@ -26,7 +26,7 @@ import {
   buildSheetAccountsFromTargets,
   summarizeSheetAccounts,
 } from './publishResult.js';
-import { getPostResultsBatch, getPost, listSocialAccounts } from './publisher.js';
+import { getPostResultsBatch, getPost, listSocialAccounts, getActivePublisher } from './publisher.js';
 import {
   annotateAccountsWithDayAttempts,
   annotateNewAccountsAgainstDayHistory,
@@ -249,17 +249,47 @@ export function getPublishContextsForToday() {
 /**
  * @param {string[]} postIds
  */
+const FRESH_POST_FALLBACK_MAX = 5;
+
 async function fetchPostsFresh(postIds) {
-  return (
-    await Promise.all(
-      postIds.map((id) =>
-        getPost(id).catch((err) => {
-          log.warn({ postId: id, err: err.message }, `[Sheets] getPost ${id}: ${err.message}`);
-          return null;
-        })
-      )
-    )
-  ).filter(Boolean);
+  const fetchOne = (id) =>
+    getPost(id).catch((err) => {
+      log.warn({ postId: id, err: err.message }, `[Sheets] getPost ${id}: ${err.message}`);
+      return null;
+    });
+
+  if (getActivePublisher() !== 'postforme') {
+    return (await Promise.all(postIds.map(fetchOne))).filter(Boolean);
+  }
+
+  // PostForme: satu batch call (≈1 request per 20 post) menggantikan N× getPost,
+  // supaya tidak menghabiskan jatah rate limit bersama.
+  const posts = [];
+  let missing = [];
+  try {
+    const batch = await getPostResultsBatch(postIds);
+    for (const id of postIds) {
+      const socialAccounts = batch.get(id);
+      if (socialAccounts?.length) {
+        posts.push({ id, status: 'published', socialAccounts, caption: '', scheduledAt: null });
+      } else {
+        missing.push(id);
+      }
+    }
+  } catch (err) {
+    // Rate limit: jangan fan-out ke getPost per-post.
+    log.warn({ err: err.message }, `[Sheets] getPostResultsBatch: ${err.message}`);
+    return posts;
+  }
+
+  // Post yang belum punya hasil (masih diproses): getPost hanya untuk sedikit post.
+  if (missing.length && missing.length <= FRESH_POST_FALLBACK_MAX) {
+    for (const id of missing) {
+      const post = await fetchOne(id);
+      if (post) posts.push(post);
+    }
+  }
+  return posts;
 }
 
 async function resolveAccountsForSheetWrite(accounts, postIds) {

@@ -48,6 +48,14 @@ export function classifyRetryError(error) {
     };
   }
 
+  if (/daily cap on new active users/i.test(raw)) {
+    return {
+      action: RETRY_ACTION.QUOTA_TOMORROW,
+      hint:
+        'Batas harian TikTok untuk app (akun aktif baru) tercapai — reset otomatis dalam 24 jam. Jangan retry sekarang, coba lagi besok.',
+    };
+  }
+
   if (/too many actions|reached_active_user_cap/i.test(raw)) {
     return {
       action: RETRY_ACTION.RATE_LIMIT_MAYBE_LIVE,
