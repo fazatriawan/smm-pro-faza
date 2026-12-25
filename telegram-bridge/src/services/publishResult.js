@@ -281,7 +281,7 @@ export function buildSheetAccountsFromTargets(allAccounts, expectedIds, posts) {
   /** @type {Map<string, { network?: string, username?: string, status?: string, error?: string | null, platformPostId?: string | null }>} */
   const statusById = new Map();
 
-  // Per-account postId (lebih akurat dari postIdByNet)
+  // Per-account postId
   /** @type {Map<string, string>} */
   const postIdById = new Map();
 
@@ -289,10 +289,6 @@ export function buildSheetAccountsFromTargets(allAccounts, expectedIds, posts) {
   // gunakan username+network sebagai secondary key lookup
   /** @type {Map<string, { acct: object, postId: string }>} */
   const statusByUsernameNet = new Map();
-
-  // Fallback postId per network (untuk akun yang benar-benar tidak ditemukan)
-  /** @type {Map<string, string>} */
-  const postIdByNet = new Map();
 
   for (const post of posts) {
     if (!post?.id) continue;
@@ -309,7 +305,6 @@ export function buildSheetAccountsFromTargets(allAccounts, expectedIds, posts) {
           statusByUsernameNet.set(key, { acct, postId: post.id });
         }
       }
-      if (n) postIdByNet.set(n, post.id);
     }
   }
 
@@ -327,14 +322,12 @@ export function buildSheetAccountsFromTargets(allAccounts, expectedIds, posts) {
       if (match) { acct = match.acct; postId = match.postId; }
     }
 
-    const resolvedPostId = postId || postIdByNet.get(net) || '';
-
     if (!acct) {
       return {
         network: net,
         username: user,
         accountId: exp.id,
-        postId: resolvedPostId,
+        postId: postId || '',
         status: 'pending',
         platformPostId: undefined,
         error: undefined,
@@ -349,7 +342,7 @@ export function buildSheetAccountsFromTargets(allAccounts, expectedIds, posts) {
       network: net,
       username: (acct.username || user).replace(/^@/, ''),
       accountId: exp.id,
-      postId: resolvedPostId,
+      postId,
       pageId: acct.pageId ?? exp.pageId ?? undefined,
       platformPostId: acct.platformPostId ?? undefined,
       status,
