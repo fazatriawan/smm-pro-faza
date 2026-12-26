@@ -483,7 +483,7 @@ async function fetchAccounts() {
  * @returns {Promise<{ id: string, url: string, filename: string, mimeType: string }>}
  */
 export async function uploadMediaBuffer({ buffer, filename, mimeType }) {
-  // Step 1: minta signed upload URL — retry pada rate limit (429)
+  // Step 1: minta signed upload URL — retry pada rate limit (429) & error upstream transien (502/503/504/bad_gateway)
   let createRes;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
@@ -497,11 +497,17 @@ export async function uploadMediaBuffer({ buffer, filename, mimeType }) {
       const status = err.response?.status;
       const isLimiter = err.code === 'POSTFORME_ACCOUNTS_LIMIT';
       const isRateLimit = isLimiter || status === 429 || String(err.response?.data?.code ?? '').includes('rate_limit');
-      if (isRateLimit && attempt < 3) {
+      const isTransient =
+        status === 502 || status === 503 || status === 504 ||
+        err.code === 'ECONNRESET' || err.code === 'ETIMEDOUT' || err.code === 'ECONNABORTED' ||
+        /bad_gateway|frontline:upstream/.test(String(err.response?.data ?? ''));
+      if ((isRateLimit || isTransient) && attempt < 3) {
         const retryAfter = isLimiter
           ? err.retrySeconds
-          : Number(err.response?.headers?.['retry-after'] || 10) * (attempt + 1);
-        log.warn({ attempt, retryAfter }, '[PostForme] create-upload-url rate limited — retry');
+          : isRateLimit
+            ? Number(err.response?.headers?.['retry-after'] || 10) * (attempt + 1)
+            : 5 * (attempt + 1);
+        log.warn({ attempt, retryAfter, transient: isTransient }, '[PostForme] create-upload-url gagal sementara — retry');
         await sleep(retryAfter * 1000);
         continue;
       }

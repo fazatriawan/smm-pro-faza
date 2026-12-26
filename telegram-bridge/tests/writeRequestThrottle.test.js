@@ -88,3 +88,37 @@ test('uploadMediaBuffer recognizes the pre-send limiter, retries using its retry
   );
   assert.equal(createUploadUrlCalls, 0, 'create-upload-url must never reach the network once the shared budget is exhausted');
 });
+
+test('uploadMediaBuffer retries create-upload-url on a transient upstream bad_gateway, then succeeds', async t => {
+  applyTestEnv();
+  const original = axios.defaults.adapter;
+  t.after(() => { axios.defaults.adapter = original; });
+  let createUploadUrlCalls = 0;
+  axios.defaults.adapter = async config => {
+    if (config.method === 'get') {
+      return { status: 200, data: { data: [], meta: { total: 0 } }, headers: {}, config };
+    }
+    if (config.url === '/v1/media/create-upload-url') {
+      createUploadUrlCalls++;
+      if (createUploadUrlCalls === 1) {
+        const err = new Error('bad gateway');
+        err.response = {
+          status: 502,
+          data: '{"code":"err:frontline:upstream:bad_gateway","message":"The application reset the connection unexpectedly. Please try again."}',
+          headers: {},
+        };
+        throw err;
+      }
+      return { status: 200, data: { data: { upload_url: 'https://upload.example/signed', media_url: 'https://upload.example/final' } }, headers: {}, config };
+    }
+    if (config.url === 'https://upload.example/signed') {
+      return { status: 200, data: {}, headers: {}, config };
+    }
+    throw new Error('unexpected request ' + config.url);
+  };
+  const api = await import('../src/services/postforme.js?bad-gateway-retry');
+
+  const result = await api.uploadMediaBuffer({ buffer: Buffer.from('x'), filename: 'a.jpg', mimeType: 'image/jpeg' });
+  assert.equal(createUploadUrlCalls, 2, 'must retry once after the transient bad_gateway before succeeding');
+  assert.equal(result.url, 'https://upload.example/final');
+});
